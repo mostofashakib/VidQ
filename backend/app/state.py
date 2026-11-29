@@ -17,7 +17,11 @@ _settings = get_settings()
 
 _providers = [OllamaProvider(model_name=_settings.ollama_model, host=_settings.ollama_host)]
 if _settings.openai_api_key:
-    _providers.append(OpenAIProvider(api_key=_settings.openai_api_key, model=_settings.openai_model))
+    _providers.append(OpenAIProvider(
+        api_key=_settings.openai_api_key,
+        model=_settings.openai_model,
+        base_url=_settings.openai_base_url or None,
+    ))
 if _settings.anthropic_api_key:
     _providers.append(AnthropicProvider(api_key=_settings.anthropic_api_key, model=_settings.claude_model))
 if _settings.openrouter_api_key:

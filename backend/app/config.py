@@ -50,16 +50,17 @@ class Settings:
         self.openrouter_api_key: str = os.getenv("OPENROUTER_API_KEY", "")
         self.openrouter_model: str = os.getenv("OPENROUTER_MODEL", "google/gemma-4-31b-it:free")
         # Model names for each provider — override via env var to switch without code changes
-        self.openai_model: str = os.getenv("OPENAI_MODEL", "gpt-4o")
+        self.openai_base_url: str = os.getenv("OPENAI_BASE_URL", "http://127.0.0.1:8080/v1").strip()
+        self.openai_model: str = os.getenv("OPENAI_MODEL", "bonsai-2:4b").strip()
         self.claude_model: str = os.getenv("CLAUDE_MODEL", "claude-haiku-4-5-20251001")
         # HTTP-Referer sent to OpenRouter so usage is attributed correctly
         self.openrouter_site_url: str = os.getenv("OPENROUTER_SITE_URL", "https://vidq.app")
         self.auth_enabled: bool = os.getenv("AUTH_ENABLED", "False").lower() in ("true", "1", "yes")
         # LLM provider selection: "ollama" | "openai" | "anthropic" | "openrouter" | "" (auto-fallback chain)
-        self.llm_provider: str = os.getenv("LLM_PROVIDER", "ollama").lower().strip()
+        self.llm_provider: str = os.getenv("LLM_PROVIDER", "openai").lower().strip()
         self.translate_llm_provider: str = os.getenv("TRANSLATE_LLM_PROVIDER", self.llm_provider).lower().strip()
         self.ollama_host: str = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")
-        self.ollama_model: str = os.getenv("OLLAMA_MODEL", "gemma4:26b")
+        self.ollama_model: str = os.getenv("OLLAMA_MODEL", "bonsai-2:4b")
 
         # Transcription adapter for the Translate feature
         # Options: faster_whisper (default, local) | openai_whisper

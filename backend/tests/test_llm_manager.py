@@ -125,3 +125,17 @@ async def test_providers_without_a_thinking_switch_accept_the_flag():
     provider.client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
 
     assert await provider.call_text("plan", think=True) == {"ok": True}
+
+
+@pytest.mark.asyncio
+async def test_openai_provider_accepts_custom_base_url_and_strips_thinking_in_translation():
+    class FakeCompletions:
+        async def create(self, **kwargs):
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="<think>internal</think>Translated text"))])
+
+    provider = OpenAIProvider(api_key="test", model="bonsai-2:4b", base_url="http://127.0.0.1:8080/v1")
+    assert str(provider.client.base_url).rstrip("/") == "http://127.0.0.1:8080/v1"
+
+    provider.client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
+    result = await provider.call_translate_text("Hello")
+    assert result == "Translated text"

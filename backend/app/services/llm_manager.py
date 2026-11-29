@@ -177,8 +177,11 @@ class OllamaProvider(LLMProvider):
 
 
 class OpenAIProvider(LLMProvider):
-    def __init__(self, api_key: str, model: str):
-        self.client = AsyncOpenAI(api_key=api_key)
+    def __init__(self, api_key: str, model: str, base_url: str | None = None):
+        kwargs = {"api_key": api_key}
+        if base_url:
+            kwargs["base_url"] = base_url
+        self.client = AsyncOpenAI(**kwargs)
         self.model_name = model
 
     async def call_text(self, prompt: str, think: bool = False) -> dict:
@@ -191,13 +194,15 @@ class OpenAIProvider(LLMProvider):
         return _parse_json(response.choices[0].message.content.strip())
 
     async def call_translate_text(self, prompt: str) -> str:
+        import re as _re
         response = await self.client.chat.completions.create(
             model=self.model_name,
             messages=[{"role": "user", "content": prompt}],
             max_tokens=4096,
             temperature=0.1,
         )
-        return response.choices[0].message.content.strip()
+        content = response.choices[0].message.content.strip()
+        return _re.sub(r'<think>.*?</think>', '', content, flags=_re.DOTALL).strip()
 
     async def call_vision(self, prompt: str, image_b64: str, think: bool = False) -> dict:
         response = await self.client.chat.completions.create(
