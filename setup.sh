@@ -193,14 +193,14 @@ install_real_esrgan_macos() {
 install_python_realesrgan() {
     local venv_dir="${BACKEND_DIR}/.realesrgan-venv"
     local model_dir="${BACKEND_DIR}/models/realesrgan"
-    local model_path="${model_dir}/RealESRGAN_x4plus.pth"
-    local model_url="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth"
+    local model_path="${model_dir}/2xNomosUni_compact_multijpg_ldl.safetensors"
+    local model_url="https://huggingface.co/Phips/2xNomosUni_compact_multijpg_ldl/resolve/main/2xNomosUni_compact_multijpg_ldl.safetensors"
     local python_bin="${venv_dir}/bin/python"
 
     ensure_command curl "Install curl, then rerun ./setup.sh."
 
     if [ ! -x "$python_bin" ]; then
-        log "Creating Python Real-ESRGAN backend venv"
+        log "Creating Python Enhance backend venv"
         if command -v uv >/dev/null 2>&1; then
             uv python install 3.11
             uv venv --python 3.11 "$venv_dir"
@@ -208,49 +208,45 @@ install_python_realesrgan() {
             python3 -m venv "$venv_dir"
         fi
     else
-        echo "Found Python Real-ESRGAN backend venv: ${python_bin}"
+        echo "Found Python Enhance backend venv: ${python_bin}"
     fi
 
     if ! "$python_bin" - <<'PY' >/dev/null 2>&1
 import cv2
 import torch
-import basicsr
-import facexlib
-import gfpgan
-import realesrgan
+import torchaudio
+import spandrel
+import soundfile
+from LavaSR.model import LavaEnhance2
 PY
     then
-        log "Installing Python Real-ESRGAN backend packages"
-        if ! "$python_bin" -m pip --version >/dev/null 2>&1; then
-            "$python_bin" -m ensurepip --upgrade || true
-        fi
-        if "$python_bin" -m pip --version >/dev/null 2>&1; then
+        log "Installing Python Enhance backend packages (Spandrel + LavaSR)"
+        if command -v uv >/dev/null 2>&1; then
+            uv pip install --python "$python_bin" torch torchvision torchaudio spandrel opencv-python soundfile huggingface-hub "git+https://github.com/ysharma3501/LavaSR.git"
+        elif "$python_bin" -m pip --version >/dev/null 2>&1 || "$python_bin" -m ensurepip --upgrade >/dev/null 2>&1; then
             "$python_bin" -m pip install --upgrade pip
-            "$python_bin" -m pip install "numpy<2" "torch==2.1.2" "torchvision==0.16.2"
-            "$python_bin" -m pip install "opencv-python==4.9.0.80" basicsr facexlib gfpgan realesrgan
-        elif command -v uv >/dev/null 2>&1; then
-            uv pip install --python "$python_bin" "numpy<2" "torch==2.1.2" "torchvision==0.16.2"
-            uv pip install --python "$python_bin" "opencv-python==4.9.0.80" basicsr facexlib gfpgan realesrgan
+            "$python_bin" -m pip install torch torchvision torchaudio spandrel opencv-python soundfile huggingface-hub "git+https://github.com/ysharma3501/LavaSR.git"
         else
-            echo "Could not install Python Real-ESRGAN packages because pip is missing." >&2
-            echo "Install pip in ${venv_dir}, or install uv and rerun ./setup.sh." >&2
+            echo "Could not install Python Enhance packages because uv and pip are missing." >&2
+            echo "Install uv or pip in ${venv_dir}, then rerun ./setup.sh." >&2
             exit 1
         fi
     else
-        echo "Python Real-ESRGAN packages already installed"
+        echo "Python Enhance packages already installed"
     fi
 
     mkdir -p "$model_dir"
     if [ ! -f "$model_path" ]; then
-        log "Downloading RealESRGAN_x4plus weights"
+        log "Downloading 2xNomosUni_compact_multijpg_ldl restoration weights"
         curl -L --fail "$model_url" -o "$model_path"
     fi
 
     update_env_value "REAL_ESRGAN_BACKEND" "auto"
     update_env_value "REAL_ESRGAN_PYTHON" "$python_bin"
     update_env_value "REAL_ESRGAN_MODEL_PATH" "$model_path"
+    update_env_value "ENHANCE_AUDIO_RESTORE" "true"
 
-    echo "Installed Python Real-ESRGAN backend: ${python_bin}"
+    echo "Installed Python Enhance backend: ${python_bin}"
     echo "Installed model weights: ${model_path}"
 }
 

@@ -153,11 +153,11 @@ Every feature has its own job queue with progress, cancel buttons and download l
 
 ## Dependency notes
 
-### Real-ESRGAN
+### Enhance (Spandrel 2x + LavaSR)
 
-Homebrew doesn't ship `realesrgan-ncnn-vulkan`, so VidQ installs two Enhance backends. The ncnn Vulkan one is fast but crashes on some macOS GPU and Vulkan setups. The Python one runs the upstream PyTorch code. It's slower and takes over when ncnn crashes.
+VidQ defaults to a piped PyTorch Enhance backend using [Spandrel](https://github.com/chaiNNer-org/spandrel) with `2xNomosUni_compact_multijpg_ldl` for 2x compression-aware video restoration (zero PNG disk round-trips, batched MPS/CUDA/CPU inference) and [LavaSR v2](https://github.com/ysharma3501/LavaSR) for 48 kHz audio denoising and bandwidth extension. `realesrgan-ncnn-vulkan` remains available as a fallback when `REAL_ESRGAN_BACKEND=ncnn` or the Python backend isn't installed.
 
-`./setup.sh` installs the official release binary into `~/.local/opt/realesrgan-ncnn-vulkan` and links it into `~/.local/bin/realesrgan-ncnn-vulkan`. If `backend/.env` exists, setup also writes `REAL_ESRGAN_BIN`, `REAL_ESRGAN_PYTHON` and `REAL_ESRGAN_MODEL_PATH` for you.
+`./setup.sh` installs the Enhance Python environment into `backend/.realesrgan-venv` and downloads the restoration weights into `backend/models/realesrgan/`. If `backend/.env` exists, setup also writes `REAL_ESRGAN_BIN`, `REAL_ESRGAN_PYTHON`, `REAL_ESRGAN_MODEL_PATH` and `ENHANCE_AUDIO_RESTORE` for you.
 
 ### Whisper
 
@@ -304,12 +304,12 @@ The relay only fetches the stream it resolved and the parts its playlists list, 
 
 ### Enhance
 
-Enhance runs Real-ESRGAN over 60-second chunks:
+Enhance restores video and audio over 60-second chunks:
 
-1. Split the video into 60-second chunks.
-2. Process up to 5 chunks at a time, within the shared worker limit.
-3. Extract frames and upscale them with ncnn. Switch to the Python backend if ncnn crashes.
-4. Reassemble the chunks in order and mux the original audio back in.
+1. Extract the audio track and restore speech clarity and high-frequency bandwidth to 48 kHz with LavaSR v2 (falling back to the original audio if unavailable).
+2. Split the video into 60-second chunks and process up to 5 chunks at a time within the shared worker limit.
+3. Stream raw RGB frames through `ffmpeg` pipes into Spandrel (`2xNomosUni_compact_multijpg_ldl` on MPS/CUDA/CPU) in batches and encode directly back to MP4, or fall back to `realesrgan-ncnn-vulkan` when configured without the Python backend.
+4. Reassemble the chunks in order and mux the restored audio back in.
 
 Chunking keeps disk use bounded on long videos, and the shared limit stops one Enhance job from starving the rest of the queue.
 

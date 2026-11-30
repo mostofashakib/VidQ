@@ -254,11 +254,13 @@ def test_enhance_missing_backend_marks_failed(client):
     assert "brew install" not in (result.get("error") or "")
 
 
-def test_enhance_uses_python_backend_when_ncnn_crashes(client):
-    """If ncnn segfaults, auto mode should use the Python Real-ESRGAN backend."""
-    python_invocations: list[dict] = []
+def test_enhance_prefers_piped_spandrel_and_lavasr_in_auto_mode(client):
+    """Auto mode should prefer piped Spandrel video + LavaSR audio restoration without PNG extraction."""
+    video_invocations: list[dict] = []
+    audio_invocations: list[dict] = []
+    ncnn_invocations: list[list[str]] = []
 
-    class NcnnCrashPythonSuccessPopen:
+    class PipedSpandrelAndLavaPopen:
         def __init__(self, cmd, stdout=None, stderr=None, cwd=None, env=None, **kwargs):
             self.stdout = iter([])
             self.stderr = iter([])
@@ -266,18 +268,21 @@ def test_enhance_uses_python_backend_when_ncnn_crashes(client):
             cmd_list = list(cmd)
 
             if any(str(part).endswith("realesrgan-ncnn-vulkan") for part in cmd_list):
+                ncnn_invocations.append(cmd_list)
                 self.returncode = -11
                 return
 
             if str(cmd_list[0]) == "/tmp/realesrgan-python":
-                python_invocations.append({"cmd": cmd_list, "cwd": cwd, "env": env})
-                input_dir = cmd_list[cmd_list.index("--input") + 1]
-                output_dir = cmd_list[cmd_list.index("--output") + 1]
-                os.makedirs(output_dir, exist_ok=True)
-                for name in os.listdir(input_dir):
-                    source = os.path.join(input_dir, name)
-                    if os.path.isfile(source):
-                        shutil.copy(source, os.path.join(output_dir, name))
+                script = str(cmd_list[1])
+                in_path = cmd_list[cmd_list.index("--input") + 1]
+                out_path = cmd_list[cmd_list.index("--output") + 1]
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                with open(out_path, "wb") as f:
+                    f.write(b"fake-restored" * 200)
+                if script.endswith("lavasr_audio_runner.py"):
+                    audio_invocations.append({"cmd": cmd_list, "cwd": cwd, "env": env, "in": in_path})
+                else:
+                    video_invocations.append({"cmd": cmd_list, "cwd": cwd, "env": env, "in": in_path})
                 return
 
             if "-segment_time" in cmd_list:
@@ -286,14 +291,6 @@ def test_enhance_uses_python_backend_when_ncnn_crashes(client):
                 os.makedirs(chunk_dir, exist_ok=True)
                 with open(os.path.join(chunk_dir, "chunk_0000.mp4"), "wb") as f:
                     f.write(b"fake-chunk" * 200)
-                return
-
-            if str(cmd_list[-1]).endswith("%08d.png"):
-                pat = cmd_list[-1]
-                frames_dir = os.path.dirname(pat)
-                os.makedirs(frames_dir, exist_ok=True)
-                with open(os.path.join(frames_dir, "00000001.png"), "wb") as f:
-                    f.write(b"fake-png" * 200)
                 return
 
             out = cmd_list[-1]
@@ -315,11 +312,11 @@ def test_enhance_uses_python_backend_when_ncnn_crashes(client):
         with patch("app.services.enhance_worker._resolve_real_esrgan_python",
                    return_value="/tmp/realesrgan-python"):
             with patch("app.services.enhance_worker._resolve_real_esrgan_model_path",
-                       return_value="/tmp/RealESRGAN_x4plus.pth"):
+                       return_value="/tmp/2xNomosUni_compact_multijpg_ldl.safetensors"):
                 with patch("app.services.enhance_worker._probe_video",
-                           return_value=(30.0, 5.0, 640, 480)):
+                           return_value=(30.0, 5.0, 640, 360)):
                     with patch("app.services.enhance_worker.subprocess.Popen",
-                               NcnnCrashPythonSuccessPopen):
+                               PipedSpandrelAndLavaPopen):
                         r = client.post(
                             "/enhance-video",
                             files=[("file", ("video.mp4", io.BytesIO(_fake_mp4()), "video/mp4"))],
@@ -328,12 +325,15 @@ def test_enhance_uses_python_backend_when_ncnn_crashes(client):
                         assert r.status_code == 200
                         result = _wait_for_enhance_job(client, r.json()["job_id"])
 
-    assert result["status"] == "done", f"Expected Python fallback completion, got: {result}"
+    assert result["status"] == "done", f"Expected piped Spandrel completion, got: {result}"
     assert result["result_url"] is not None
-    assert python_invocations
-    assert python_invocations[0]["cwd"].endswith("/backend")
-    assert "PYTHONPATH" not in python_invocations[0]["env"]
-    assert "backend/app/services" not in python_invocations[0]["cmd"][1]
+    assert not ncnn_invocations
+    assert video_invocations and "--pipe" in video_invocations[0]["cmd"]
+    assert video_invocations[0]["cwd"].endswith("/backend")
+    assert "PYTHONPATH" not in video_invocations[0]["env"]
+    assert "backend/app/services" not in video_invocations[0]["cmd"][1]
+    assert audio_invocations
+    assert audio_invocations[0]["cmd"][1].endswith("lavasr_audio_runner.py")
 
 
 def test_enhance_fails_when_ncnn_crashes_and_python_backend_missing(client):
@@ -504,18 +504,19 @@ def test_enhance_processes_chunks_in_parallel(client):
     try:
         with patch("app.services.enhance_worker._resolve_real_esrgan_bin",
                    return_value="/usr/local/bin/realesrgan-ncnn-vulkan"):
-            with patch("app.services.enhance_worker._probe_video",
-                       return_value=(30.0, 305.0, 640, 480)):
-                with patch("app.services.enhance_worker.subprocess.Popen", fake_popen):
-                    with patch("app.services.enhance_worker._run_real_esrgan",
-                               side_effect=fake_real_esrgan):
-                        r = client.post(
-                            "/enhance-video",
-                            files=[("file", ("video.mp4", io.BytesIO(_fake_mp4()), "video/mp4"))],
-                            headers=AUTH,
-                        )
-                        assert r.status_code == 200
-                        result = _wait_for_enhance_job(client, r.json()["job_id"])
+            with patch("app.services.enhance_worker._resolve_real_esrgan_python", return_value=None):
+                with patch("app.services.enhance_worker._probe_video",
+                           return_value=(30.0, 305.0, 640, 480)):
+                    with patch("app.services.enhance_worker.subprocess.Popen", fake_popen):
+                        with patch("app.services.enhance_worker._run_real_esrgan",
+                                   side_effect=fake_real_esrgan):
+                            r = client.post(
+                                "/enhance-video",
+                                files=[("file", ("video.mp4", io.BytesIO(_fake_mp4()), "video/mp4"))],
+                                headers=AUTH,
+                            )
+                            assert r.status_code == 200
+                            result = _wait_for_enhance_job(client, r.json()["job_id"])
     finally:
         for _ in range(reserved_slots):
             global_job_semaphore.release()
@@ -582,16 +583,17 @@ def test_enhance_retries_frame_by_frame_when_realesrgan_directory_mode_crashes(c
 
     with patch("app.services.enhance_worker._resolve_real_esrgan_bin",
                return_value="/usr/local/bin/realesrgan-ncnn-vulkan"):
-        with patch("app.services.enhance_worker._probe_video",
-                   return_value=(30.0, 5.0, 640, 480)):
-            with patch("app.services.enhance_worker.subprocess.Popen", DirectoryCrashPopen):
-                r = client.post(
-                    "/enhance-video",
-                    files=[("file", ("video.mp4", io.BytesIO(_fake_mp4()), "video/mp4"))],
-                    headers=AUTH,
-                )
-                assert r.status_code == 200
-                result = _wait_for_enhance_job(client, r.json()["job_id"])
+        with patch("app.services.enhance_worker._resolve_real_esrgan_python", return_value=None):
+            with patch("app.services.enhance_worker._probe_video",
+                       return_value=(30.0, 5.0, 640, 480)):
+                with patch("app.services.enhance_worker.subprocess.Popen", DirectoryCrashPopen):
+                    r = client.post(
+                        "/enhance-video",
+                        files=[("file", ("video.mp4", io.BytesIO(_fake_mp4()), "video/mp4"))],
+                        headers=AUTH,
+                    )
+                    assert r.status_code == 200
+                    result = _wait_for_enhance_job(client, r.json()["job_id"])
 
     assert result["status"] == "done", f"Expected frame retry completion, got: {result}"
     assert result["result_url"] is not None
@@ -732,3 +734,135 @@ def test_enhance_cancel_job(client):
     if r2.status_code == 204:
         r3 = client.get(f"/enhance-jobs/{job_id}", headers=AUTH)
         assert r3.json()["status"] == "cancelled"
+
+
+def test_enhance_falls_back_to_original_audio_when_lavasr_fails(client):
+    """Optional LavaSR audio restoration failure should fall back to original audio without failing the job."""
+
+    class LavaFailPopen:
+        def __init__(self, cmd, stdout=None, stderr=None, **kwargs):
+            self.stdout = iter([])
+            self.stderr = iter([])
+            self.returncode = 0
+            cmd_list = list(cmd)
+
+            if str(cmd_list[0]) == "/tmp/realesrgan-python":
+                if str(cmd_list[1]).endswith("lavasr_audio_runner.py"):
+                    self.returncode = 1
+                    self.stderr = iter(["lavasr error\n"])
+                    return
+                if "--output" in cmd_list:
+                    out_path = cmd_list[cmd_list.index("--output") + 1]
+                    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                    with open(out_path, "wb") as f:
+                        f.write(b"fake-pipe" * 200)
+                    return
+
+            if "-segment_time" in cmd_list:
+                chunk_dir = os.path.dirname(cmd_list[-1])
+                os.makedirs(chunk_dir, exist_ok=True)
+                with open(os.path.join(chunk_dir, "chunk_0000.mp4"), "wb") as f:
+                    f.write(b"fake-chunk" * 200)
+                return
+
+            out = cmd_list[-1]
+            if not out.startswith("-") and "%" not in out and not out.endswith(".txt"):
+                parent = os.path.dirname(out)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(out, "wb") as f:
+                    f.write(b"fake-data" * 200)
+
+        def wait(self):
+            return self.returncode
+
+        def kill(self):
+            pass
+
+    with patch("app.services.enhance_worker._resolve_real_esrgan_bin", return_value=None):
+        with patch("app.services.enhance_worker._resolve_real_esrgan_python", return_value="/tmp/realesrgan-python"):
+            with patch("app.services.enhance_worker._resolve_real_esrgan_model_path",
+                       return_value="/tmp/2xNomosUni_compact_multijpg_ldl.safetensors"):
+                with patch("app.services.enhance_worker._probe_video", return_value=(24.0, 2.0, 640, 360)):
+                    with patch("app.services.enhance_worker.subprocess.Popen", LavaFailPopen):
+                        r = client.post(
+                            "/enhance-video",
+                            files=[("file", ("video.mp4", io.BytesIO(_fake_mp4()), "video/mp4"))],
+                            headers=AUTH,
+                        )
+                        assert r.status_code == 200
+                        result = _wait_for_enhance_job(client, r.json()["job_id"])
+
+    assert result["status"] == "done", f"Expected fallback completion, got: {result}"
+    assert result["result_url"] is not None
+
+
+def test_enhance_falls_back_to_ncnn_when_spandrel_pipe_fails(client):
+    """If Spandrel piped mode fails in auto mode and ncnn is available, ncnn fallback should run."""
+    ncnn_calls: list[list[str]] = []
+
+    class SpandrelFailNcnnSuccessPopen:
+        def __init__(self, cmd, stdout=None, stderr=None, **kwargs):
+            self.stdout = iter([])
+            self.stderr = iter([])
+            self.returncode = 0
+            cmd_list = list(cmd)
+
+            if str(cmd_list[0]) == "/tmp/realesrgan-python":
+                self.returncode = 1
+                return
+
+            if any(str(part).endswith("realesrgan-ncnn-vulkan") for part in cmd_list):
+                ncnn_calls.append(cmd_list)
+                in_dir = cmd_list[cmd_list.index("-i") + 1]
+                out_dir = cmd_list[cmd_list.index("-o") + 1]
+                os.makedirs(out_dir, exist_ok=True)
+                for fn in os.listdir(in_dir):
+                    shutil.copy(os.path.join(in_dir, fn), os.path.join(out_dir, fn))
+                return
+
+            if "-segment_time" in cmd_list:
+                chunk_dir = os.path.dirname(cmd_list[-1])
+                os.makedirs(chunk_dir, exist_ok=True)
+                with open(os.path.join(chunk_dir, "chunk_0000.mp4"), "wb") as f:
+                    f.write(b"fake-chunk" * 200)
+                return
+
+            if str(cmd_list[-1]).endswith("%08d.png"):
+                frames_dir = os.path.dirname(cmd_list[-1])
+                os.makedirs(frames_dir, exist_ok=True)
+                with open(os.path.join(frames_dir, "00000001.png"), "wb") as f:
+                    f.write(b"fake-png" * 200)
+                return
+
+            out = cmd_list[-1]
+            if not out.startswith("-") and "%" not in out and not out.endswith(".txt"):
+                parent = os.path.dirname(out)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(out, "wb") as f:
+                    f.write(b"fake-data" * 200)
+
+        def wait(self):
+            return self.returncode
+
+        def kill(self):
+            pass
+
+    with patch("app.services.enhance_worker._resolve_real_esrgan_bin",
+               return_value="/usr/local/bin/realesrgan-ncnn-vulkan"):
+        with patch("app.services.enhance_worker._resolve_real_esrgan_python", return_value="/tmp/realesrgan-python"):
+            with patch("app.services.enhance_worker._resolve_real_esrgan_model_path",
+                       return_value="/tmp/2xNomosUni_compact_multijpg_ldl.safetensors"):
+                with patch("app.services.enhance_worker._probe_video", return_value=(24.0, 2.0, 640, 360)):
+                    with patch("app.services.enhance_worker.subprocess.Popen", SpandrelFailNcnnSuccessPopen):
+                        r = client.post(
+                            "/enhance-video",
+                            files=[("file", ("video.mp4", io.BytesIO(_fake_mp4()), "video/mp4"))],
+                            headers=AUTH,
+                        )
+                        assert r.status_code == 200
+                        result = _wait_for_enhance_job(client, r.json()["job_id"])
+
+    assert result["status"] == "done", f"Expected ncnn fallback completion, got: {result}"
+    assert ncnn_calls

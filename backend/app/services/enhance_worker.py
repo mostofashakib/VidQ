@@ -15,6 +15,11 @@ from pathlib import Path
 import imageio_ffmpeg
 
 from app.config import get_settings
+from app.services.audio_restore import (
+    lavasr_audio_runner_path,
+    resolve_enhance_python,
+    restore_audio_to_m4a,
+)
 from app.services.ffmpeg_utils import ProcessRunResult, run_progress_process
 from app.services.global_semaphore import global_job_semaphore
 from app.services.worker_runtime import (
@@ -94,21 +99,7 @@ def _resolve_real_esrgan_bin(configured_path: str = "") -> Optional[str]:
 
 
 def _resolve_real_esrgan_python(configured_path: str = "") -> Optional[str]:
-    candidates = []
-    if configured_path:
-        candidates.append(str(Path(configured_path).expanduser()))
-
-    service_dir = Path(__file__).resolve().parent
-    backend_dir = service_dir.parent.parent
-    candidates.extend([
-        str(backend_dir / ".realesrgan-venv" / "bin" / "python"),
-        str(backend_dir / ".venv" / "bin" / "python"),
-    ])
-
-    for candidate in candidates:
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
-    return None
+    return resolve_enhance_python(configured_path)
 
 
 def _resolve_real_esrgan_model_path(
@@ -119,7 +110,11 @@ def _resolve_real_esrgan_model_path(
         candidates.append(str(Path(configured_path).expanduser()))
 
     backend_dir = Path(__file__).resolve().parent.parent.parent
-    candidates.append(str(backend_dir / "models" / "realesrgan" / "RealESRGAN_x4plus.pth"))
+    models_dir = backend_dir / "models" / "realesrgan"
+    candidates.extend([
+        str(models_dir / "2xNomosUni_compact_multijpg_ldl.safetensors"),
+        str(models_dir / "RealESRGAN_x4plus.pth"),
+    ])
 
     for candidate in candidates:
         if os.path.isfile(candidate):
@@ -339,6 +334,10 @@ def _real_esrgan_python_runner_path() -> str:
     return str(backend_dir / "scripts" / "realesrgan_python_runner.py")
 
 
+def _lavasr_audio_runner_path() -> str:
+    return lavasr_audio_runner_path()
+
+
 def _real_esrgan_base_command(
     real_esrgan_bin: str,
     input_path: str,
@@ -392,6 +391,42 @@ def _run_real_esrgan_per_frame(
         )
         if result.returncode != 0:
             raise _SubprocessError(result.returncode, result.stderr)
+
+
+def _run_spandrel_pipe_chunk(
+    job_id: str,
+    *,
+    python_executable: str,
+    model_path: str,
+    chunk_path: str,
+    enhanced_chunk: str,
+    width: int,
+    height: int,
+    fps: float,
+    target_height: int,
+    ffmpeg_exe: str,
+) -> None:
+    backend_dir = str(Path(__file__).resolve().parent.parent.parent)
+    result = _run_subprocess_result_isolated(
+        job_id,
+        [
+            python_executable,
+            _real_esrgan_python_runner_path(),
+            "--pipe",
+            "--input", chunk_path,
+            "--width", str(width),
+            "--height", str(height),
+            "--fps", str(fps),
+            "--target-height", str(target_height),
+            "--model", model_path,
+            "--batch-size", "4",
+            "--ffmpeg", ffmpeg_exe,
+            "--output", enhanced_chunk,
+        ],
+        cwd=backend_dir,
+    )
+    if result.returncode != 0:
+        raise _SubprocessError(result.returncode, result.stderr)
 
 
 def _run_real_esrgan_python_backend(
@@ -459,6 +494,16 @@ def _run_real_esrgan(
     if backend not in {"auto", "ncnn", "python"}:
         raise RuntimeError("REAL_ESRGAN_BACKEND must be one of: auto, ncnn, python")
 
+    if backend in {"auto", "python"} and python_executable and model_path:
+        _run_real_esrgan_python_backend(
+            job_id,
+            python_executable,
+            model_path,
+            frames_dir,
+            enhanced_dir,
+        )
+        return
+
     ncnn_error: Exception | None = None
     if backend in {"auto", "ncnn"} and real_esrgan_bin:
         try:
@@ -488,14 +533,6 @@ def _run_real_esrgan(
             if ncnn_error:
                 raise RuntimeError(_python_backend_install_message()) from ncnn_error
             raise RuntimeError(_real_esrgan_install_message())
-        _run_real_esrgan_python_backend(
-            job_id,
-            python_executable,
-            model_path,
-            frames_dir,
-            enhanced_dir,
-        )
-        return
 
     raise RuntimeError(_real_esrgan_install_message())
 
@@ -518,6 +555,8 @@ def _process_chunk(
     tmp_base: str,
     ffmpeg_exe: str,
     fps: float,
+    width: int,
+    height: int,
     target_height: int,
     backend: str,
     real_esrgan_bin: str | None,
@@ -531,6 +570,38 @@ def _process_chunk(
         enhanced_dir = os.path.join(tmp_base, f"enhanced_{chunk_index:04d}")
         enhanced_chunk = os.path.join(tmp_base, f"enhanced_chunk_{chunk_index:04d}.mp4")
 
+        # Winning strategy: stream raw RGB frames directly through Spandrel 2x on
+        # MPS/CUDA/CPU without writing thousands of PNGs to disk.
+        tried_python_pipe = False
+        if backend in {"auto", "python"} and real_esrgan_python and real_esrgan_model_path:
+            tried_python_pipe = True
+            try:
+                _run_spandrel_pipe_chunk(
+                    job_id,
+                    python_executable=real_esrgan_python,
+                    model_path=real_esrgan_model_path,
+                    chunk_path=chunk_path,
+                    enhanced_chunk=enhanced_chunk,
+                    width=width,
+                    height=height,
+                    fps=fps,
+                    target_height=target_height,
+                    ffmpeg_exe=ffmpeg_exe,
+                )
+                return chunk_index, enhanced_chunk
+            except _CancelledError:
+                raise
+            except Exception as error:
+                if backend == "python" or not real_esrgan_bin:
+                    raise
+                logger.warning(
+                    "[%s] Spandrel piped backend failed on chunk %s; falling back to ncnn: %s",
+                    job_id,
+                    chunk_index,
+                    error,
+                )
+                cleanup_paths([enhanced_chunk])
+
         try:
             os.makedirs(frames_dir)
             os.makedirs(enhanced_dir)
@@ -542,7 +613,7 @@ def _process_chunk(
 
             _run_real_esrgan(
                 job_id,
-                backend=backend,
+                backend="ncnn" if tried_python_pipe else backend,
                 real_esrgan_bin=real_esrgan_bin,
                 python_executable=real_esrgan_python,
                 model_path=real_esrgan_model_path,
@@ -567,6 +638,42 @@ def _process_chunk(
         finally:
             shutil.rmtree(frames_dir, ignore_errors=True)
             shutil.rmtree(enhanced_dir, ignore_errors=True)
+
+
+def _prepare_audio_track(
+    job_id: str,
+    *,
+    input_path: str,
+    tmp_base: str,
+    audio_path: str,
+    ffmpeg_exe: str,
+    python_executable: str | None,
+    restore_audio: bool,
+) -> bool:
+    """Extract audio and optionally restore speech/bandwidth with LavaSR v2 (best-effort)."""
+    def _run_cancellable(cmd: list[str], cwd: str | None) -> tuple[int, str]:
+        with _global_slot(job_id):
+            if cwd is not None:
+                res = _run_subprocess_result_isolated(job_id, cmd, cwd=cwd)
+            else:
+                res = _run_subprocess_result(job_id, cmd)
+            return res.returncode, res.stderr
+
+    try:
+        return restore_audio_to_m4a(
+            input_path,
+            audio_path,
+            tmp_base,
+            python_executable=python_executable,
+            restore_with_lavasr=bool(restore_audio and os.path.isfile(_lavasr_audio_runner_path())),
+            ffmpeg_exe=ffmpeg_exe,
+            run_cmd=_run_cancellable,
+        )
+    except _CancelledError:
+        raise
+    except Exception as e:
+        logger.info(f"[{job_id}] Audio extraction skipped: {e}")
+        return False
 
 
 def _process_job(job_id: str) -> None:
@@ -613,21 +720,17 @@ def _process_job(job_id: str) -> None:
             job.phase = "splitting"
             job.progress = 1
 
-        # 5. Extract audio (best-effort; no audio → proceed without it)
+        # 5. Extract & optionally restore audio (best-effort; no audio → proceed without it)
         audio_path = os.path.join(tmp_base, "audio.m4a")
-        has_audio = False
-        try:
-            with _global_slot(job_id):
-                _run_subprocess(job_id, [
-                    ffmpeg_exe, "-y", "-i", job.input_path,
-                    "-vn", "-c:a", "aac", "-b:a", "192k",
-                    audio_path,
-                ])
-            has_audio = os.path.exists(audio_path) and os.path.getsize(audio_path) > 0
-        except _CancelledError:
-            raise
-        except Exception as e:
-            logger.info(f"[{job_id}] Audio extraction skipped: {e}")
+        has_audio = _prepare_audio_track(
+            job_id,
+            input_path=job.input_path,
+            tmp_base=tmp_base,
+            audio_path=audio_path,
+            ffmpeg_exe=ffmpeg_exe,
+            python_executable=real_esrgan_python,
+            restore_audio=settings.enhance_audio_restore,
+        )
 
         # 6. Split into 60s chunks (video track only)
         chunk_pattern = os.path.join(chunks_dir, "chunk_%04d.mp4")
@@ -670,6 +773,8 @@ def _process_job(job_id: str) -> None:
                     tmp_base=tmp_base,
                     ffmpeg_exe=ffmpeg_exe,
                     fps=fps,
+                    width=width,
+                    height=height,
                     target_height=target_height,
                     backend=backend,
                     real_esrgan_bin=real_esrgan_bin,

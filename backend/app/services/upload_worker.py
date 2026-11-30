@@ -1,12 +1,20 @@
 import os
 import queue
 import subprocess
+import tempfile
 import threading
 import logging
 from typing import Optional
 
 from app.config import get_settings
 from app.db import SessionLocal, create_video_record
+from app.services.audio_restore import (
+    is_low_quality_audio,
+    probe_audio_quality,
+    remux_video_with_audio,
+    resolve_enhance_python,
+    restore_audio_to_m4a,
+)
 from app.services.ffmpeg_utils import (
     build_normalize_command,
     output_file_is_valid,
@@ -115,6 +123,7 @@ def _scale_to_720p(job: UploadJob, file_path: str, total_duration_s: Optional[fl
     Aspect ratio is preserved with letterbox/pillarbox padding to fill exactly 1280×720.
     Returns final path, or None on cancel/failure.
     """
+    _maybe_restore_upload_audio(file_path, get_settings())
     base = os.path.splitext(file_path)[0]
     out_path = f"{base}_converted.mp4"
     cmd = build_normalize_command(input_path=file_path, output_path=out_path)
@@ -155,6 +164,32 @@ def _scale_to_720p(job: UploadJob, file_path: str, total_duration_s: Optional[fl
         job.scale_progress = 100
     logger.info(f"[{job.job_id}] Converted → {os.path.basename(out_path)}")
     return out_path
+
+
+def _maybe_restore_upload_audio(file_path: str, settings) -> None:
+    """Automatically restore non-standard/low-quality audio on uploaded videos before normalization."""
+    if not settings.enhance_audio_restore:
+        return
+    audio_info = probe_audio_quality(file_path)
+    if not is_low_quality_audio(audio_info):
+        return
+    python_exe = resolve_enhance_python(settings.real_esrgan_python)
+    if not python_exe:
+        return
+    with tempfile.TemporaryDirectory(prefix="vidq_upload_audio_") as tmp_dir:
+        restored_m4a = os.path.join(tmp_dir, "restored.m4a")
+        if not restore_audio_to_m4a(
+            file_path,
+            restored_m4a,
+            tmp_dir,
+            python_executable=python_exe,
+            restore_with_lavasr=True,
+        ):
+            return
+        ext = os.path.splitext(file_path)[1] or ".mp4"
+        remuxed = os.path.join(tmp_dir, f"remuxed{ext}")
+        if remux_video_with_audio(file_path, restored_m4a, remuxed):
+            os.replace(remuxed, file_path)
 
 
 def _process_job(job_id: str, file_path: str, original_name: str) -> None:

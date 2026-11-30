@@ -83,6 +83,8 @@ class Settings:
         self.real_esrgan_backend: str = os.getenv("REAL_ESRGAN_BACKEND", "auto").lower().strip()
         self.real_esrgan_python: str = os.getenv("REAL_ESRGAN_PYTHON", "").strip()
         self.real_esrgan_model_path: str = os.getenv("REAL_ESRGAN_MODEL_PATH", "").strip()
+        # Local speech denoising + 48 kHz bandwidth extension (LavaSR v2)
+        self.enhance_audio_restore: bool = _get_bool_env("ENHANCE_AUDIO_RESTORE", default=True)
 
         # Base URL for generating self-referencing URLs (e.g. temp_storage links)
         self.base_url: str = os.getenv("BASE_URL", "http://localhost:8000")

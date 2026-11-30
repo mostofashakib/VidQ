@@ -113,8 +113,8 @@ export function VideoCard({
               type="button"
               title={
                 isLowRes
-                  ? `Low resolution (${metaHeight}p). Click to upscale to HD with Real-ESRGAN`
-                  : "Click to upscale video quality with Real-ESRGAN"
+                  ? `Low resolution (${metaHeight}p). Click to upscale to 720p+ and restore audio`
+                  : "Click to upscale video quality & restore audio"
               }
               disabled={isBusy || isEnhancing}
               onClick={(e) => {
@@ -131,7 +131,7 @@ export function VideoCard({
                 className={`w-3 h-3 ${isLowRes ? "text-amber-400 animate-pulse" : "text-gray-400"}`}
               />
               <span>
-                {metaHeight ? `${metaHeight}p` : "Web"} · {isLowRes ? "Upscale to HD" : "Upscale"}
+                {metaHeight ? `${metaHeight}p` : "Web"} · {isLowRes ? "Upscale to 720p" : "Upscale"}
               </span>
             </button>
           )}
