@@ -134,13 +134,22 @@ SEARCH_SAFE_SEARCH=off
 
 ### Enhance backend
 
-VidQ supports two Enhance restoration strategies (`seedvr2` is the default, and both are selectable in the UI and API):
+VidQ supports three Enhance restoration strategies (`flashvsr` is the default, and all three are selectable in the UI and API):
 
-- **SeedVR2 3B (`seedvr2`, default):** Diffusion video restoration — best quality on low-resolution or heavily compressed old-camera footage. Runs on-demand on Modal GPUs (`A100-80GB` by default) when Modal auth is configured (`~/.modal.toml` or `MODAL_TOKEN_ID` + `MODAL_TOKEN_SECRET`), or locally via `SEEDVR2_RUNNER=local`.
-- **RealESRGAN x2+ (`realesrgan`, fast):** Compression-aware 2× restoration via piped Spandrel PyTorch (`ncnn` fallback), paired with `LavaSR v2` audio enhancement.
+- **FlashVSR+ (Base) (`flashvsr`, default):** High-detail, fast streaming diffusion restoration (~2.5x–3x faster than SeedVR2 on the same GPU) running on on-demand Modal GPUs (`A100-80GB` by default) with Triton block-sparse attention and `LavaSR v2` audio restoration.
+- **SeedVR2 3B (`seedvr2`):** Alternative one-step diffusion restoration model. Runs on-demand on Modal GPUs when Modal auth is configured (`~/.modal.toml` or `MODAL_TOKEN_ID` + `MODAL_TOKEN_SECRET`), or locally via `SEEDVR2_RUNNER=local`.
+- **RealESRGAN x2+ (`realesrgan`, local):** Compression-aware 2× restoration via piped Spandrel PyTorch (`ncnn` fallback), paired with `LavaSR v2` audio enhancement.
 
 ```env
-ENHANCE_DEFAULT_STRATEGY=seedvr2
+ENHANCE_DEFAULT_STRATEGY=flashvsr
+FLASHVSR_MODAL_APP_NAME=vidq-flashvsr
+FLASHVSR_MODAL_GPU=A100-80GB
+FLASHVSR_MODE=base
+FLASHVSR_CHUNK_DURATION=20
+FLASHVSR_MODAL_MAX_WORKERS=4
+FLASHVSR_TEMPORAL_COMPRESSION=4
+FLASHVSR_COLOR_CORRECTION=false
+
 SEEDVR2_RUNNER=auto
 SEEDVR2_MODAL_APP_NAME=vidq-seedvr2
 SEEDVR2_MODAL_GPU=A100-80GB
@@ -159,9 +168,10 @@ REAL_ESRGAN_PYTHON=/path/to/backend/.realesrgan-venv/bin/python
 REAL_ESRGAN_MODEL_PATH=/path/to/backend/models/realesrgan/RealESRGAN_x2plus.pth
 ```
 
-To use Modal on-demand GPUs for SeedVR2, authenticate with `modal token new` (stored outside the repo in `~/.modal.toml`) or export `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` in your shell environment (never commit tokens to git or `.env`), then deploy the worker once:
+To use Modal on-demand GPUs for FlashVSR+ (Base) and SeedVR2, authenticate with `modal token new` (stored outside the repo in `~/.modal.toml`) or export `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` in your shell environment (never commit tokens to git or `.env`), then deploy the workers once (they scale to zero containers when idle so no GPU hours are billed while unused):
 
 ```bash
+cd backend && .venv/bin/modal deploy modal_flashvsr_app.py
 cd backend && .venv/bin/modal deploy modal_seedvr2_app.py
 ```
 
@@ -173,15 +183,16 @@ cd backend && .venv/bin/modal deploy modal_seedvr2_app.py
 - Combine: drop in 2 to 20 clips and get one MP4 with crossfades.
 - Translate: upload a video and get it back with burned-in English subtitles.
 - Trim: upload a video and export the segment you select.
-- Enhance: restore low-quality footage using `SeedVR2 3B` (default, Modal GPU or local) or `RealESRGAN x2+` (fast), with automatic letterbox cropping, `48 kHz` audio extension, and resumable per-chunk checkpoints.
+- Enhance: restore low-quality footage using `FlashVSR+ (Base)` (default, Modal GPU), `SeedVR2 3B` (Modal GPU or local), or `RealESRGAN x2+` (local), with automatic letterbox cropping, `48 kHz` audio extension, and resumable per-chunk checkpoints.
 
 Every feature has its own job queue with progress, cancel buttons and download links.
 
 ## Dependency notes
 
-### Enhance (SeedVR2 3B + RealESRGAN_x2plus + LavaSR v2)
+### Enhance (FlashVSR+ Base + SeedVR2 3B + RealESRGAN_x2plus + LavaSR v2)
 
-- **SeedVR2 (`modal_seedvr2_app.py`):** Runs `SeedVR2 3B` FP16 on on-demand Modal GPUs (`A100-80GB` by default) with a persistent Modal Volume (`vidq-seedvr2-models`) that caches weights after the first run. Multi-chunk jobs fan out across up to `SEEDVR2_MODAL_MAX_WORKERS` containers concurrently.
+- **FlashVSR+ (`modal_flashvsr_app.py`):** Runs `FlashVSR+ (Base)` on on-demand Modal GPUs (`A100-80GB` by default) using bundled Triton block-sparse attention (`flashvsr_attn`) with a persistent Modal Volume (`vidq-flashvsr-models`) caching weights after the first run and automatic 128-pixel resolution alignment. Scales to zero (`Tasks: 0`) when idle.
+- **SeedVR2 (`modal_seedvr2_app.py`):** Runs `SeedVR2 3B` FP16 on on-demand Modal GPUs (`A100-80GB` by default) with a persistent Modal Volume (`vidq-seedvr2-models`) caching weights after the first run. Multi-chunk jobs fan out across up to `FLASHVSR_MODAL_MAX_WORKERS` / `SEEDVR2_MODAL_MAX_WORKERS` containers concurrently.
 - **Spandrel 2x + LavaSR v2:** Uses [Spandrel](https://github.com/chaiNNer-org/spandrel) with `RealESRGAN_x2plus` for fast piped restoration (zero PNG disk round-trips, batched MPS/CUDA/CPU inference) and [LavaSR v2](https://github.com/ysharma3501/LavaSR) for `48 kHz` audio bandwidth extension (speech denoising is disabled by default to preserve original loudness and clarity; enable explicitly with `--denoise`). `realesrgan-ncnn-vulkan` remains available as a fallback when `REAL_ESRGAN_BACKEND=ncnn` or the Python backend isn't installed.
 
 `./setup.sh` installs the Enhance Python environment into `backend/.realesrgan-venv` and downloads `RealESRGAN_x2plus.pth` into `backend/models/realesrgan/`. Local SeedVR2 installation (`backend/.seedvr2-venv` and `backend/models/seedvr2/`) is skipped automatically when Modal credentials exist unless `FORCE_LOCAL_SEEDVR2=1` is set.
@@ -257,7 +268,7 @@ Media tools, browser automation, LLM providers and local storage
 - Workers: services in `backend/app/services` run the long video tasks outside the request handlers, so the UI stays responsive.
 - Queue runtime: shared helpers keep job state, cancellation, cleanup and the global concurrency limit in one place.
 - Media: `imageio-ffmpeg`, `yt-dlp`, `agent-browser`, Patchright and Playwright do the downloading, probing, converting, trimming, combining, subtitling and final MP4 output.
-- AI: Download uses LLM-guided browser navigation and the ComputerUse engine. Search uses an LLM to plan queries and score results. Translate uses Whisper plus an LLM. Enhance uses SeedVR2 3B (Modal GPU or local fallback), Real-ESRGAN x2+, and LavaSR v2.
+- AI: Download uses LLM-guided browser navigation and the ComputerUse engine. Search uses an LLM to plan queries and score results. Translate uses Whisper plus an LLM. Enhance uses FlashVSR+ (Base) on Modal GPU, SeedVR2 3B (Modal GPU or local fallback), Real-ESRGAN x2+, and LavaSR v2.
 - Storage: SQLite holds saved video metadata. Generated files live in `backend/temp_storage`, and FastAPI serves them back.
 
 ## How it's built
@@ -266,7 +277,7 @@ Media tools, browser automation, LLM providers and local storage
 - Combine takes the clips in order and runs a single ffmpeg pass to a 720p MP4, padded the same way.
 - Translate extracts the audio, transcribes it locally with `faster-whisper` or with OpenAI Whisper, translates the text, builds subtitles and burns them in.
 - Trim takes start and end timestamps from the UI, and ffmpeg exports that segment.
-- Enhance splits videos into checkpointed chunks, restores them with `SeedVR2 3B` (default, via Modal GPU or local fallback) or `RealESRGAN_x2plus` (fast), and stitches video and audio back together. Interrupted/failed jobs can resume until their TTL expires.
+- Enhance splits videos into checkpointed chunks, restores them with `FlashVSR+ (Base)` (default, via Modal GPU), `SeedVR2 3B` (via Modal GPU or local fallback), or `RealESRGAN_x2plus` (local), and stitches video and audio back together. Interrupted/failed jobs can resume until their TTL expires.
 - Setup installs the Python, Node, browser, frontend, backend and Enhance dependencies, so a fresh clone starts with `./run.sh`.
 
 Download is more involved, so it gets its own section.
@@ -334,8 +345,8 @@ The relay only fetches the stream it resolved and the parts its playlists list, 
 Enhance restores video and audio with automatic border cleanup and resumable per-chunk checkpoints:
 
 1. Extract the audio track and restore high-frequency bandwidth to 48 kHz with LavaSR v2 (preserving original speech loudness and clarity; falling back to original audio if unavailable).
-2. Auto-detect and crop significant black letterbox/pillarbox borders (`ENHANCE_AUTO_CROP=true`), then target `720p` for SD sources (`< 720p`, or `<= 720p` for SeedVR2; capped at `1080p` on SeedVR2 and `2160p` on Real-ESRGAN).
-3. Split the video into chunks (`10s` for `seedvr2`, `60s` for `realesrgan`) and process remaining chunks in parallel across Modal `A100-80GB` containers (for remote `seedvr2`) or locally (piped Spandrel `RealESRGAN_x2plus` with `realesrgan-ncnn-vulkan` fallback).
+2. Auto-detect and crop significant black letterbox/pillarbox borders (`ENHANCE_AUTO_CROP=true`), then target `720p` for SD sources (`128`-pixel aligned on `flashvsr`, e.g. `1408x768`, capped at `1080p` for diffusion models and `2160p` for Real-ESRGAN).
+3. Split the video into chunks (`20s` for `flashvsr`, `10s` for `seedvr2`, `60s` for `realesrgan`) and process remaining chunks in parallel across Modal `A100-80GB` containers (for `flashvsr` and remote `seedvr2`) or locally (piped Spandrel `RealESRGAN_x2plus` with `realesrgan-ncnn-vulkan` fallback).
 4. Atomically persist each finished chunk to `backend/temp_storage/checkpoints/<key>/` with a configurable TTL (`ENHANCE_CHECKPOINT_TTL_SECONDS`, default `86400s`). Incomplete jobs can resume from completed chunks via `POST /enhance-jobs/{job_id}/resume` or the UI **Resume** button; on startup, FastAPI prunes all stale checkpoints and expired temporary artifacts past `TEMP_STORAGE_TTL_SECONDS`.
 5. Reassemble the chunks in order, mux the restored audio back in, and remove the finished checkpoint directory.
 

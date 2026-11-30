@@ -1139,9 +1139,9 @@ def test_enhance_startup_reconciliation_loads_non_stale_and_purges_expired(tmp_p
 
 
 def test_target_enhance_height_targets_720p_on_sd_videos():
-    from app.services.enhance_worker import _target_enhance_height
+    from app.services.enhance_worker import _flashvsr_target_dimensions, _target_enhance_height
 
-    # SD videos (<720p) target 720p for both strategies (avoiding 2.25x 1080p cost)
+    # SD videos (<720p) target 720p across strategies (avoiding 2.25x 1080p cost)
     assert _target_enhance_height(360, "realesrgan") == 720
     assert _target_enhance_height(480, "realesrgan") == 720
     assert _target_enhance_height(542, "realesrgan") == 720
@@ -1149,7 +1149,11 @@ def test_target_enhance_height_targets_720p_on_sd_videos():
     assert _target_enhance_height(542, "seedvr2") == 720
     assert _target_enhance_height(720, "seedvr2") == 720
     assert _target_enhance_height(1080, "seedvr2") == 1080
+    assert _target_enhance_height(480, "flashvsr") == 720
+    assert _target_enhance_height(1080, "flashvsr") == 1080
     assert _target_enhance_height(720, "realesrgan") == 1440
+    assert _flashvsr_target_dimensions(960, 544, 720) == (1408, 768)
+    assert _flashvsr_target_dimensions(640, 480, 720) == (1024, 768)
 
 
 def test_enhance_auto_crops_letterbox_before_seedvr2(client, tmp_path):

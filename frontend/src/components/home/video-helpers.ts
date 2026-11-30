@@ -48,7 +48,15 @@ export function translatePhaseMessage(data: TranslateJobData): string {
 }
 
 export function enhanceStrategyLabel(strategy?: string): string {
-  return strategy === "seedvr2" ? "SeedVR2 3B" : "RealESRGAN x2+";
+  switch (strategy) {
+    case "seedvr2":
+      return "SeedVR2 3B";
+    case "realesrgan":
+      return "RealESRGAN x2+";
+    case "flashvsr":
+    default:
+      return "FlashVSR+ (Base)";
+  }
 }
 
 export function mergeServerEnhanceJobs(

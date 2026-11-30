@@ -83,10 +83,26 @@ class Settings:
         self.real_esrgan_backend: str = os.getenv("REAL_ESRGAN_BACKEND", "auto").lower().strip()
         self.real_esrgan_python: str = os.getenv("REAL_ESRGAN_PYTHON", "").strip()
         self.real_esrgan_model_path: str = os.getenv("REAL_ESRGAN_MODEL_PATH", "").strip()
-        # SeedVR2 diffusion restoration option ("seedvr2" strategy, default)
+        # Video enhancement strategies: "flashvsr" (default) | "seedvr2" | "realesrgan"
         self.enhance_default_strategy: str = _get_choice_env(
-            "ENHANCE_DEFAULT_STRATEGY", ("seedvr2", "realesrgan"), default="seedvr2"
+            "ENHANCE_DEFAULT_STRATEGY", ("flashvsr", "seedvr2", "realesrgan"), default="flashvsr"
         )
+        # FlashVSR+ Base diffusion restoration on Modal GPU (default strategy)
+        self.flashvsr_modal_app_name: str = os.getenv("FLASHVSR_MODAL_APP_NAME", "vidq-flashvsr").strip()
+        self.flashvsr_modal_function_name: str = os.getenv(
+            "FLASHVSR_MODAL_FUNCTION_NAME", "restore_chunk_bytes"
+        ).strip()
+        self.flashvsr_modal_gpu: str = os.getenv("FLASHVSR_MODAL_GPU", "A100-80GB").strip()
+        self.flashvsr_mode: str = _get_choice_env("FLASHVSR_MODE", ("base", "turbo", "v1"), default="base")
+        self.flashvsr_chunk_duration: int = max(2, int(os.getenv("FLASHVSR_CHUNK_DURATION", "20") or "20"))
+        self.flashvsr_modal_max_workers: int = max(
+            1, int(os.getenv("FLASHVSR_MODAL_MAX_WORKERS", "4") or "4")
+        )
+        raw_tc = int(os.getenv("FLASHVSR_TEMPORAL_COMPRESSION", "4") or "4")
+        self.flashvsr_temporal_compression: int = raw_tc if raw_tc in (1, 2, 4) else 4
+        self.flashvsr_color_correction: bool = _get_bool_env("FLASHVSR_COLOR_CORRECTION", default=False)
+
+        # SeedVR2 diffusion restoration option ("seedvr2" strategy)
         self.seedvr2_runner: str = _get_choice_env(
             "SEEDVR2_RUNNER", ("auto", "modal", "local"), default="auto"
         )

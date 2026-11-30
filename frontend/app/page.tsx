@@ -272,7 +272,7 @@ export default function HomePage() {
   );
 
   const handleStartUpscale = useCallback(
-    async (targetVideo: Video, strategy: EnhanceStrategy = "seedvr2") => {
+    async (targetVideo: Video, strategy: EnhanceStrategy = "flashvsr") => {
       if (!token) return;
       setActionPendingId(targetVideo.id);
       try {

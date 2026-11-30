@@ -34,7 +34,7 @@ export default function EnhancePage() {
   const router = useRouter();
 
   const [file, setFile] = useState<File | null>(null);
-  const [strategy, setStrategy] = useState<EnhanceStrategy>("seedvr2");
+  const [strategy, setStrategy] = useState<EnhanceStrategy>("flashvsr");
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -207,41 +207,49 @@ export default function EnhancePage() {
             )}
           </div>
           {/* Strategy Selector */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-4">
-            <button
-              type="button"
-              onClick={() => setStrategy("seedvr2")}
-              className={`text-left p-3.5 rounded-2xl border transition-all cursor-pointer ${
-                strategy === "seedvr2"
-                  ? "border-amber-400 bg-amber-500/15 shadow-sm shadow-amber-500/15"
-                  : "border-white/10 bg-white/5 hover:border-white/20"
-              }`}
-            >
-              <div className="flex items-center gap-2 text-sm font-semibold text-white">
-                <Sparkles className="w-4 h-4 text-amber-400" />
-                Best (Default) · SeedVR2 3B
-              </div>
-              <p className="text-xs text-gray-400 mt-1">
-                Diffusion restoration on Modal GPU + LavaSR audio. Checkpointed per chunk.
-              </p>
-            </button>
-            <button
-              type="button"
-              onClick={() => setStrategy("realesrgan")}
-              className={`text-left p-3.5 rounded-2xl border transition-all cursor-pointer ${
-                strategy === "realesrgan"
-                  ? "border-indigo-400 bg-indigo-500/15 shadow-sm shadow-indigo-500/15"
-                  : "border-white/10 bg-white/5 hover:border-white/20"
-              }`}
-            >
-              <div className="flex items-center gap-2 text-sm font-semibold text-white">
-                <Zap className="w-4 h-4 text-indigo-400" />
-                Fast · RealESRGAN x2+
-              </div>
-              <p className="text-xs text-gray-400 mt-1">
-                Crisp local 2× restoration + LavaSR audio. Quick turnaround.
-              </p>
-            </button>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-4">
+            {(
+              [
+                {
+                  id: "flashvsr" as EnhanceStrategy,
+                  title: "Best & Fast · FlashVSR+ (Base)",
+                  desc: "Default. Highest detail, fast streaming diffusion on Modal GPU + LavaSR audio.",
+                  activeClass: "border-emerald-400 bg-emerald-500/15 shadow-sm shadow-emerald-500/15",
+                  icon: <Sparkles className="w-4 h-4 text-emerald-400 shrink-0" />,
+                },
+                {
+                  id: "seedvr2" as EnhanceStrategy,
+                  title: "SeedVR2 3B",
+                  desc: "One-step diffusion restoration on Modal GPU or local + LavaSR audio.",
+                  activeClass: "border-amber-400 bg-amber-500/15 shadow-sm shadow-amber-500/15",
+                  icon: <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />,
+                },
+                {
+                  id: "realesrgan" as EnhanceStrategy,
+                  title: "Local · RealESRGAN x2+",
+                  desc: "Local 2× upscaler + LavaSR audio. Runs without cloud GPU.",
+                  activeClass: "border-indigo-400 bg-indigo-500/15 shadow-sm shadow-indigo-500/15",
+                  icon: <Zap className="w-4 h-4 text-indigo-400 shrink-0" />,
+                },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setStrategy(opt.id)}
+                className={`text-left p-3.5 rounded-2xl border transition-all cursor-pointer ${
+                  strategy === opt.id
+                    ? opt.activeClass
+                    : "border-white/10 bg-white/5 hover:border-white/20"
+                }`}
+              >
+                <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                  {opt.icon}
+                  <span>{opt.title}</span>
+                </div>
+                <p className="text-xs text-gray-400 mt-1">{opt.desc}</p>
+              </button>
+            ))}
           </div>
           {error && <p className="text-red-400 text-sm mt-3">{error}</p>}
           <div className="flex gap-3 mt-4">

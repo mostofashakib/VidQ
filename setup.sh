@@ -407,8 +407,8 @@ fi
 if [ "${SKIP_SEEDVR2:-0}" = "1" ]; then
     echo "Skipped SeedVR2 backend because SKIP_SEEDVR2=1"
 elif [ "${FORCE_LOCAL_SEEDVR2:-0}" != "1" ] && { [ -f "${HOME}/.modal.toml" ] || [ -n "${MODAL_TOKEN_ID:-}" ]; }; then
-    echo "Detected Modal credentials — configuring SeedVR2 on-demand GPU runner (set FORCE_LOCAL_SEEDVR2=1 for local fallback weights)"
-    update_env_value "ENHANCE_DEFAULT_STRATEGY" "seedvr2"
+    echo "Detected Modal credentials — configuring FlashVSR+ Base (default) & SeedVR2 on-demand GPUs (set FORCE_LOCAL_SEEDVR2=1 for local SeedVR2 fallback weights)"
+    update_env_value "ENHANCE_DEFAULT_STRATEGY" "flashvsr"
     update_env_value "SEEDVR2_RUNNER" "auto"
 else
     install_seedvr2

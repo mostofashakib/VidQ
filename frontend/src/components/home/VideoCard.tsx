@@ -110,35 +110,48 @@ export function VideoCard({
               Upscaling…
             </span>
           ) : choosingStrategy ? (
-            <div className="inline-flex items-center gap-1 rounded-full bg-white/5 border border-white/15 px-1.5 py-0.5">
-              <button
-                type="button"
-                title="Best quality diffusion restoration (SeedVR2 3B on Modal GPU, default)"
-                disabled={isBusy || isEnhancing}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setChoosingStrategy(false);
-                  onStartUpscale(video, "seedvr2");
-                }}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 border border-amber-500/30 cursor-pointer"
-              >
-                <Sparkles className="w-2.5 h-2.5 text-amber-300" />
-                SeedVR2
-              </button>
-              <button
-                type="button"
-                title="Fast 2× local AI upscale (RealESRGAN_x2plus)"
-                disabled={isBusy || isEnhancing}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setChoosingStrategy(false);
-                  onStartUpscale(video, "realesrgan");
-                }}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-indigo-500/20 hover:bg-indigo-500/35 text-indigo-200 border border-indigo-500/30 cursor-pointer"
-              >
-                <Zap className="w-2.5 h-2.5 text-indigo-300" />
-                Fast
-              </button>
+            <div className="inline-flex flex-wrap items-center gap-1 rounded-full bg-white/5 border border-white/15 px-1.5 py-0.5">
+              {(
+                [
+                  {
+                    id: "flashvsr" as EnhanceStrategy,
+                    label: "FlashVSR+",
+                    title: "Best quality & fast diffusion restoration (FlashVSR+ Base on Modal GPU, default)",
+                    classes: "bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-200 border-emerald-500/30",
+                    icon: <Sparkles className="w-2.5 h-2.5 text-emerald-300" />,
+                  },
+                  {
+                    id: "seedvr2" as EnhanceStrategy,
+                    label: "SeedVR2",
+                    title: "Diffusion restoration (SeedVR2 3B on Modal GPU or local)",
+                    classes: "bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 border-amber-500/30",
+                    icon: <Sparkles className="w-2.5 h-2.5 text-amber-300" />,
+                  },
+                  {
+                    id: "realesrgan" as EnhanceStrategy,
+                    label: "RealESRGAN",
+                    title: "Local 2× AI upscale (RealESRGAN_x2plus)",
+                    classes: "bg-indigo-500/20 hover:bg-indigo-500/35 text-indigo-200 border-indigo-500/30",
+                    icon: <Zap className="w-2.5 h-2.5 text-indigo-300" />,
+                  },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  title={opt.title}
+                  disabled={isBusy || isEnhancing}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setChoosingStrategy(false);
+                    onStartUpscale(video, opt.id);
+                  }}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border cursor-pointer ${opt.classes}`}
+                >
+                  {opt.icon}
+                  {opt.label}
+                </button>
+              ))}
               <button
                 type="button"
                 title="Close upscale options"
@@ -156,8 +169,8 @@ export function VideoCard({
               type="button"
               title={
                 isLowRes
-                  ? `Low resolution (${metaHeight}p). Choose Fast (RealESRGAN) or Best (SeedVR2 3B)`
-                  : "Choose Fast (RealESRGAN) or Best (SeedVR2 3B) upscale"
+                  ? `Low resolution (${metaHeight}p). Choose FlashVSR+ (default), SeedVR2 3B, or RealESRGAN`
+                  : "Choose FlashVSR+ (default), SeedVR2 3B, or RealESRGAN upscale"
               }
               disabled={isBusy || isEnhancing}
               onClick={(e) => {

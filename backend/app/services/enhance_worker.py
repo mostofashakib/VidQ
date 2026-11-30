@@ -39,6 +39,7 @@ from app.services.video_utils import (
     resolve_enhance_model_path,
     spandrel_runner_path,
 )
+from app.services.modal_flashvsr import run_modal_flashvsr_chunk
 from app.services.modal_seedvr2 import modal_auth_available, run_modal_seedvr2_chunk
 from app.services.ffmpeg_utils import ProcessRunResult, run_progress_process
 from app.services.global_semaphore import global_job_semaphore
@@ -57,7 +58,7 @@ logger = logging.getLogger("EnhanceWorker")
 MAX_WORKERS = 5
 CHUNK_DURATION = 60
 MAX_CHUNK_WORKERS = 5
-VALID_ENHANCE_STRATEGIES = ("realesrgan", "seedvr2")
+VALID_ENHANCE_STRATEGIES = ("flashvsr", "seedvr2", "realesrgan")
 
 _jobs: dict[str, "EnhanceJob"] = {}
 _lock = threading.Lock()
@@ -865,7 +866,7 @@ def _run_real_esrgan(
 
 def _target_enhance_height(height: int, strategy: str = "realesrgan") -> int:
     """Compute output height: SD videos target 720p to avoid 2.25x 1080p diffusion/VAE cost."""
-    if strategy == "seedvr2":
+    if strategy in ("seedvr2", "flashvsr"):
         target_height = 720 if height <= 720 else min(height, 1080)
     elif height < 720:
         target_height = 720
@@ -876,6 +877,18 @@ def _target_enhance_height(height: int, strategy: str = "realesrgan") -> int:
     if target_height % 2 != 0:
         target_height += 1
     return target_height
+
+
+def _flashvsr_target_dimensions(
+    src_width: int,
+    src_height: int,
+    desired_height: int,
+) -> tuple[int, int]:
+    """Compute 128-aligned (width, height) preserving aspect ratio as closely as possible."""
+    target_h = max(128, int(round(desired_height / 128.0) * 128))
+    aspect = (src_width / src_height) if (src_width > 0 and src_height > 0) else (16.0 / 9.0)
+    target_w = max(128, int(round((target_h * aspect) / 128.0) * 128))
+    return target_w, target_h
 
 
 def _process_chunk(
@@ -895,6 +908,12 @@ def _process_chunk(
     real_esrgan_bin: str | None,
     real_esrgan_python: str | None,
     real_esrgan_model_path: str | None,
+    flashvsr_modal_app_name: str = "vidq-flashvsr",
+    flashvsr_modal_function_name: str = "restore_chunk_bytes",
+    flashvsr_modal_gpu: str = "A100-80GB",
+    flashvsr_mode: str = "base",
+    flashvsr_temporal_compression: int = 4,
+    flashvsr_color_correction: bool = False,
     seedvr2_runner: str = "local",
     seedvr2_modal_app_name: str = "vidq-seedvr2",
     seedvr2_modal_function_name: str = "restore_chunk_bytes",
@@ -913,6 +932,26 @@ def _process_chunk(
         enhanced_dir = os.path.join(scratch_root, f"enhanced_{chunk_index:04d}")
         enhanced_chunk = os.path.join(enhanced_dir_root, f"enhanced_chunk_{chunk_index:04d}.mp4")
         tmp_chunk = f"{enhanced_chunk}.tmp.mp4"
+
+        if strategy == "flashvsr":
+            flash_w, flash_h = _flashvsr_target_dimensions(width, height, target_height)
+            try:
+                run_modal_flashvsr_chunk(
+                    chunk_path=chunk_path,
+                    enhanced_chunk=enhanced_chunk,
+                    app_name=flashvsr_modal_app_name,
+                    function_name=flashvsr_modal_function_name,
+                    gpu=flashvsr_modal_gpu,
+                    width=flash_w,
+                    height=flash_h,
+                    mode=flashvsr_mode,
+                    temporal_compression=flashvsr_temporal_compression,
+                    color_correction=flashvsr_color_correction,
+                    is_cancelled=lambda: _jobs[job_id].status == "cancelled",
+                )
+            except InterruptedError as exc:
+                raise _CancelledError() from exc
+            return chunk_index, enhanced_chunk
 
         if strategy == "seedvr2":
             if seedvr2_runner == "modal":
@@ -1061,6 +1100,18 @@ def _modal_seedvr2_available() -> bool:
     return modal_auth_available()
 
 
+def _modal_flashvsr_available() -> bool:
+    return modal_auth_available()
+
+
+def _flashvsr_install_or_modal_message() -> str:
+    return (
+        "FlashVSR+ (Base) is not configured. Ensure Modal auth (~/.modal.toml or "
+        "MODAL_TOKEN_ID/MODAL_TOKEN_SECRET) and the `modal` SDK are available, "
+        "and run `cd backend && .venv/bin/modal deploy modal_flashvsr_app.py`."
+    )
+
+
 def _seedvr2_install_or_modal_message() -> str:
     return (
         "SeedVR2 3B is not configured. Ensure Modal auth (~/.modal.toml) + `modal` SDK are available "
@@ -1078,6 +1129,24 @@ def _validate_strategy_backends(
     real_esrgan_bin = _resolve_real_esrgan_bin(settings.real_esrgan_bin)
     real_esrgan_python = _resolve_real_esrgan_python(settings.real_esrgan_python)
     real_esrgan_model_path = _resolve_real_esrgan_model_path(settings.real_esrgan_model_path)
+
+    if strategy == "flashvsr":
+        if not _modal_flashvsr_available():
+            with _lock:
+                _jobs[job_id].status = "failed"
+                _jobs[job_id].error = _flashvsr_install_or_modal_message()
+            return None
+        return {
+            "backend": backend,
+            "real_esrgan_bin": real_esrgan_bin,
+            "real_esrgan_python": real_esrgan_python,
+            "real_esrgan_model_path": real_esrgan_model_path,
+            "flashvsr_runner": "modal",
+            "seedvr2_runner": None,
+            "seedvr2_python": None,
+            "seedvr2_cli_path": None,
+            "seedvr2_model_dir": None,
+        }
 
     if strategy == "seedvr2":
         runner_pref = getattr(settings, "seedvr2_runner", "auto")
@@ -1161,7 +1230,12 @@ def _process_job(job_id: str) -> None:
 
     orig_input_path = job.input_path
     strategy = job.strategy
-    chunk_duration = settings.seedvr2_chunk_duration if strategy == "seedvr2" else CHUNK_DURATION
+    if strategy == "flashvsr":
+        chunk_duration = settings.flashvsr_chunk_duration
+    elif strategy == "seedvr2":
+        chunk_duration = settings.seedvr2_chunk_duration
+    else:
+        chunk_duration = CHUNK_DURATION
     out_filename = f"enhanced_{job_id}.mp4"
     out_path = os.path.join(settings.temp_storage_dir, out_filename)
     tmp_out_path = os.path.join(settings.temp_storage_dir, f".{out_filename}.tmp.mp4")
@@ -1356,7 +1430,11 @@ def _process_job(job_id: str) -> None:
         completed_chunks = len(already_done)
         pending_indices = [idx for idx in range(total_chunks) if idx not in done_set]
         seedvr2_runner = backends.get("seedvr2_runner") or "local"
-        if strategy == "seedvr2":
+        if strategy == "flashvsr":
+            chunk_workers = min(settings.flashvsr_modal_max_workers, max(1, len(pending_indices)))
+            seedvr2_batch_size = settings.seedvr2_batch_size
+            seedvr2_vae_tiled = settings.seedvr2_vae_tiled
+        elif strategy == "seedvr2":
             chunk_workers = (
                 min(settings.seedvr2_modal_max_workers, max(1, len(pending_indices)))
                 if seedvr2_runner == "modal"
@@ -1388,9 +1466,14 @@ def _process_job(job_id: str) -> None:
             job.progress = 5 + int((completed_chunks / total_chunks) * 85)
 
         if pending_indices:
+            runner_label = (
+                backends.get("flashvsr_runner") if strategy == "flashvsr"
+                else seedvr2_runner if strategy == "seedvr2"
+                else backends["backend"]
+            )
             logger.info(
                 f"[{job_id}] Enhancing {len(pending_indices)}/{total_chunks} remaining chunks "
-                f"(strategy={strategy}, runner={seedvr2_runner}, resumed={completed_chunks}, workers={chunk_workers})"
+                f"(strategy={strategy}, runner={runner_label}, resumed={completed_chunks}, workers={chunk_workers})"
             )
             ckpt_lock = threading.Lock()
             with ThreadPoolExecutor(max_workers=chunk_workers, thread_name_prefix=f"enhance-{job_id[:8]}") as executor:
@@ -1412,6 +1495,12 @@ def _process_job(job_id: str) -> None:
                         real_esrgan_bin=backends["real_esrgan_bin"],
                         real_esrgan_python=backends["real_esrgan_python"],
                         real_esrgan_model_path=backends["real_esrgan_model_path"],
+                        flashvsr_modal_app_name=settings.flashvsr_modal_app_name,
+                        flashvsr_modal_function_name=settings.flashvsr_modal_function_name,
+                        flashvsr_modal_gpu=settings.flashvsr_modal_gpu,
+                        flashvsr_mode=settings.flashvsr_mode,
+                        flashvsr_temporal_compression=settings.flashvsr_temporal_compression,
+                        flashvsr_color_correction=settings.flashvsr_color_correction,
                         seedvr2_runner=seedvr2_runner,
                         seedvr2_modal_app_name=settings.seedvr2_modal_app_name,
                         seedvr2_modal_function_name=settings.seedvr2_modal_function_name,

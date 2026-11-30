@@ -358,7 +358,7 @@ export async function cancelTrimJob(token: string, jobId: string): Promise<void>
 
 // ── Enhance ────────────────────────────────────────────────────────────────
 
-export type EnhanceStrategy = "realesrgan" | "seedvr2";
+export type EnhanceStrategy = "flashvsr" | "seedvr2" | "realesrgan";
 
 export interface EnhanceJobData {
   job_id: string;
@@ -380,7 +380,7 @@ export async function startEnhanceJob(
   token: string,
   file: File,
   onUploadProgress?: (percent: number) => void,
-  strategy: EnhanceStrategy = "seedvr2",
+  strategy: EnhanceStrategy = "flashvsr",
 ): Promise<EnhanceJobData> {
   const form = new FormData();
   form.append("file", file);
@@ -426,7 +426,7 @@ export async function cancelEnhanceJob(token: string, jobId: string): Promise<vo
 export async function startEnhanceForVideo(
   token: string,
   videoId: number,
-  strategy: EnhanceStrategy = "seedvr2",
+  strategy: EnhanceStrategy = "flashvsr",
 ): Promise<EnhanceJobData> {
   const res = await axios.post(`${API_URL}/videos/${videoId}/enhance`, { strategy }, {
     headers: { Authorization: `Bearer ${token}` },

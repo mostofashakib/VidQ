@@ -24,7 +24,7 @@ router = APIRouter()
 
 
 class EnhanceVideoRequest(BaseModel):
-    strategy: Optional[Literal["realesrgan", "seedvr2"]] = None
+    strategy: Optional[Literal["flashvsr", "seedvr2", "realesrgan"]] = None
 
 
 class EnhanceJobOut(BaseModel):
@@ -32,7 +32,7 @@ class EnhanceJobOut(BaseModel):
     status: str
     phase: str = "queued"
     progress: int = 0
-    strategy: str = "seedvr2"
+    strategy: str = "flashvsr"
     resumed_chunks: int = 0
     completed_chunks: int = 0
     total_chunks: int = 0
