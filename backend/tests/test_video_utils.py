@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from types import SimpleNamespace
 
 from app.services import audio_restore, video_utils
@@ -123,3 +124,44 @@ def test_ensure_min_quality_keeps_downscaled_720p_when_smaller(tmp_path, monkeyp
     assert result == str(downscaled_path)
     assert downscaled_path.exists()
     assert not video.exists()
+
+
+def test_parse_cropdetect_union_detects_windowbox_and_skips_noise():
+    # Significant windowbox inside 1276x720 -> union box returned
+    logs = (
+        "[Parsed_cropdetect_0 @ 0x1] x1:158 x2:1118 y1:90 y2:628 w:960 h:538 x:158 y:90 t:0.25 crop=960:538:158:90\n"
+        "[Parsed_cropdetect_0 @ 0x1] x1:157 x2:1119 y1:88 y2:629 w:962 h:542 x:158 y:88 t:0.50 crop=962:542:158:88\n"
+    )
+    assert video_utils.parse_cropdetect_union(logs, 1276, 720) == (962, 542, 158, 88)
+
+    # Tiny border (<8% area savings) -> skipped
+    negligible = "[Parsed_cropdetect_0 @ 0x1] crop=1260:716:8:2\n"
+    assert video_utils.parse_cropdetect_union(negligible, 1276, 720) is None
+
+    # Dark frame collapsed box (<35% width) -> rejected safely
+    collapsed = "[Parsed_cropdetect_0 @ 0x1] crop=100:100:500:300\n"
+    assert video_utils.parse_cropdetect_union(collapsed, 1276, 720) is None
+
+
+def test_detect_letterbox_crop_on_synthetic_letterboxed_mp4(tmp_path):
+    ffmpeg_exe = video_utils.imageio_ffmpeg.get_ffmpeg_exe()
+    vid = tmp_path / "letterboxed.mp4"
+    # Active 320x180 bright box padded into 640x360 black canvas
+    res = subprocess.run(
+        [
+            ffmpeg_exe, "-y",
+            "-f", "lavfi", "-i", "testsrc=size=320x180:rate=8:duration=1",
+            "-vf", "pad=640:360:160:90:black",
+            "-pix_fmt", "yuv420p",
+            str(vid),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    crop = video_utils.detect_letterbox_crop(str(vid), 640, 360, duration=1.0, ffmpeg_exe=ffmpeg_exe)
+    assert crop is not None
+    cw, ch, cx, cy = crop
+    assert 316 <= cw <= 324
+    assert 176 <= ch <= 184
+    assert 156 <= cx <= 164
+    assert 86 <= cy <= 94

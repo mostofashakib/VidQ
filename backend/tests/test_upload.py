@@ -87,6 +87,7 @@ def test_webm_upload_processing_converts_to_mp4(tmp_path, monkeypatch):
         def kill(self):
             self.returncode = -9
 
+    monkeypatch.setattr("imageio_ffmpeg.get_ffmpeg_exe", lambda: "ffmpeg")
     monkeypatch.setattr(upload_worker.subprocess, "Popen", FakePopen)
     monkeypatch.setattr(upload_worker, "output_file_is_valid", lambda _: True)
 
@@ -118,6 +119,7 @@ def test_webm_upload_processing_sets_conversion_error(tmp_path, monkeypatch):
         def kill(self):
             self.returncode = -9
 
+    monkeypatch.setattr("imageio_ffmpeg.get_ffmpeg_exe", lambda: "ffmpeg")
     monkeypatch.setattr(upload_worker.subprocess, "Popen", FakePopen)
 
     job = upload_worker.UploadJob("job-webm-fail", "broken.webm")
@@ -171,3 +173,84 @@ def test_list_upload_videos_returns_only_uploads(client, db_session):
     titles = [v["title"] for v in r.json()]
     assert "Upload Video" in titles
     assert "URL Video" not in titles
+
+
+def test_convert_upscales_low_res_via_spandrel_and_fixes_low_quality_audio(tmp_path, monkeypatch):
+    from app.services import upload_worker
+
+    input_path = tmp_path / "clip.webm"
+    input_path.write_bytes(b"webm-360p" * 200)
+    commands: list[list[str]] = []
+
+    class FakePopen:
+        def __init__(self, cmd, stdout=None, stderr=None, cwd=None, env=None, **kwargs):
+            cmd_list = list(cmd)
+            commands.append(cmd_list)
+            self.stdout = iter([])
+            self.stderr = iter([])
+            self.returncode = 0
+            out = cmd_list[cmd_list.index("--output") + 1] if "--output" in cmd_list else cmd_list[-1]
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            with open(out, "wb") as f:
+                f.write(b"upscaled-720p" * 200)
+
+        def wait(self):
+            return 0
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(upload_worker, "probe_audio_quality", lambda _: (24000, 48_000))
+    monkeypatch.setattr(upload_worker, "probe_video_details", lambda _: (640, 360, 24.0, "vp9"))
+    monkeypatch.setattr(upload_worker, "resolve_enhance_python", lambda *_: "/tmp/enhance-py")
+    monkeypatch.setattr(upload_worker, "resolve_enhance_model_path", lambda *_: "/tmp/2xNomos.safetensors")
+    monkeypatch.setattr(upload_worker, "spandrel_runner_path", lambda: __file__)
+    monkeypatch.setattr(
+        upload_worker,
+        "restore_audio_to_m4a",
+        lambda src, out_m4a, work_dir, **kw: open(out_m4a, "wb").write(b"fixed-48k" * 200) > 0,
+    )
+    monkeypatch.setattr("imageio_ffmpeg.get_ffmpeg_exe", lambda: "ffmpeg")
+    monkeypatch.setattr(upload_worker.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(upload_worker, "output_file_is_valid", lambda _: True)
+
+    job = upload_worker.UploadJob("job-upscale", "clip.webm")
+    final_path = upload_worker._scale_to_720p(job, str(input_path), total_duration_s=10.0)
+
+    assert final_path is not None and final_path.endswith("_converted.mp4")
+    assert any("--pipe" in cmd and "--target-height" in cmd and "720" in cmd for cmd in commands)
+    # Mux command copies restored audio rather than re-encoding low-quality source audio
+    assert any("restored_audio.m4a" in " ".join(cmd) for cmd in commands)
+
+
+def test_convert_keeps_original_when_720p_downscale_is_larger(tmp_path, monkeypatch):
+    from app.services import upload_worker
+
+    input_path = tmp_path / "compact_1080p.mp4"
+    input_path.write_bytes(b"orig-1080p" * 100)  # 1000 bytes
+
+    class FakePopen:
+        def __init__(self, cmd, stdout=None, stderr=None, **kwargs):
+            self.stdout = iter([])
+            self.stderr = iter([])
+            self.returncode = 0
+            with open(cmd[-1], "wb") as f:
+                f.write(b"bigger-720p" * 300)  # 3300 bytes > 1000 bytes
+
+        def wait(self):
+            return 0
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(upload_worker, "probe_audio_quality", lambda _: (48000, 192_000))
+    monkeypatch.setattr(upload_worker, "probe_video_details", lambda _: (1920, 1080, 30.0, "h264"))
+    monkeypatch.setattr("imageio_ffmpeg.get_ffmpeg_exe", lambda: "ffmpeg")
+    monkeypatch.setattr(upload_worker.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(upload_worker, "output_file_is_valid", lambda _: True)
+
+    job = upload_worker.UploadJob("job-1080p", "compact_1080p.mp4")
+    final_path = upload_worker._scale_to_720p(job, str(input_path), total_duration_s=10.0)
+
+    assert final_path == str(tmp_path / "compact_1080p_converted.mp4")
+    assert open(final_path, "rb").read() == b"orig-1080p" * 100

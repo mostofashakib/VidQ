@@ -96,7 +96,8 @@ def _infer_batch_with_fallback(
     try:
         return _infer_batch(model, rgb_frames, device, tile)
     except RuntimeError as exc:
-        if "out of memory" not in str(exc).lower():
+        msg = str(exc).lower()
+        if "out of memory" not in msg and "buffer size" not in msg:
             raise
         if device.type == "mps":
             torch.mps.empty_cache()
@@ -108,6 +109,20 @@ def _infer_batch_with_fallback(
             for frame in rgb_frames
         ]
         return np.stack(results, axis=0)
+
+
+def _decoded_dimensions(input_video: str, fallback_w: int, fallback_h: int) -> tuple[int, int]:
+    """Return auto-rotated decoded frame dimensions so rawvideo reshaping matches ffmpeg output."""
+    cap = cv2.VideoCapture(input_video)
+    try:
+        if cap.isOpened():
+            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            if w > 0 and h > 0:
+                return w, h
+    finally:
+        cap.release()
+    return fallback_w, fallback_h
 
 
 def enhance_pipe(
@@ -126,11 +141,12 @@ def enhance_pipe(
     """Stream raw RGB frames from ffmpeg through Spandrel and back to ffmpeg without PNG disk I/O."""
     device = _select_device()
     model = _load_model(model_path, device)
+    width, height = _decoded_dimensions(input_video, width, height)
     out_w = width * model.scale
     out_h = height * model.scale
 
     decode_cmd = [
-        ffmpeg_exe, "-y", "-i", input_video,
+        ffmpeg_exe, "-y", "-loglevel", "error", "-i", input_video,
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
     ]
     encode_cmd = [

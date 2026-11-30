@@ -44,6 +44,7 @@ export default function UploadPage() {
   const router = useRouter();
 
   const [videos, setVideos] = useState<UploadedVideo[]>([]);
+  const [videoHeights, setVideoHeights] = useState<Record<number, number>>({});
   const [error, setError] = useState("");
   const [deleteId, setDeleteId] = useState<number | null>(null);
   const [showDialog, setShowDialog] = useState(false);
@@ -293,7 +294,6 @@ export default function UploadPage() {
               <Upload className="w-6 h-6 text-indigo-400" />
             </div>
             <p className="text-white font-medium">Drop video files here</p>
-            <p className="text-gray-400 text-sm">or click to browse — WebM converts to MP4, videos auto-scale to 720p</p>
             <input
               ref={fileInputRef}
               type="file"
@@ -458,7 +458,7 @@ export default function UploadPage() {
                     </span>
                   )}
                   <span className="inline-block px-3 py-1.5 bg-purple-500/10 rounded-full text-purple-300 font-medium tracking-wider uppercase text-[10px] border border-purple-500/10">
-                    720p
+                    {videoHeights[video.id] ? `${videoHeights[video.id]}p` : "MP4"}
                   </span>
                 </div>
                 <div className="rounded-xl overflow-hidden shadow-inner bg-black/40 aspect-video">
@@ -466,6 +466,12 @@ export default function UploadPage() {
                     className="w-full h-full object-cover opacity-70 group-hover:opacity-100 transition-opacity duration-300"
                     controls
                     preload="metadata"
+                    onLoadedMetadata={(e) => {
+                      const h = e.currentTarget.videoHeight;
+                      if (h) {
+                        setVideoHeights((prev) => (prev[video.id] === h ? prev : { ...prev, [video.id]: h }));
+                      }
+                    }}
                   >
                     <source src={video.url} type="video/mp4" />
                     <source src={video.url} type="video/webm" />
@@ -481,7 +487,8 @@ export default function UploadPage() {
                     e.stopPropagation();
                     try {
                       const blob = await downloadVideo(token!, video.id);
-                      downloadBlob(blob, videoDownloadName(video, "upload", "_720p"));
+                      const resTag = videoHeights[video.id] ? `_${videoHeights[video.id]}p` : "";
+                      downloadBlob(blob, videoDownloadName(video, "upload", resTag));
                     } catch {
                       window.open(video.url, "_blank");
                     }
