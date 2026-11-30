@@ -78,7 +78,7 @@ To run the LLMs locally with Ollama:
 LLM_PROVIDER=ollama
 TRANSLATE_LLM_PROVIDER=ollama
 OLLAMA_HOST=http://127.0.0.1:11434
-OLLAMA_MODEL=gemma4:26b
+OLLAMA_MODEL=bonsai-2:4b
 ```
 
 To use hosted LLMs:

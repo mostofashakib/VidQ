@@ -139,3 +139,26 @@ async def test_openai_provider_accepts_custom_base_url_and_strips_thinking_in_tr
     provider.client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
     result = await provider.call_translate_text("Hello")
     assert result == "Translated text"
+
+
+def test_settings_defaults_to_direct_ollama_with_bonsai(monkeypatch):
+    for key in (
+        "LLM_PROVIDER",
+        "TRANSLATE_LLM_PROVIDER",
+        "OLLAMA_HOST",
+        "OLLAMA_MODEL",
+        "OPENAI_BASE_URL",
+        "OPENAI_MODEL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///./test_settings.db")
+
+    from app.config import Settings
+
+    cfg = Settings()
+    assert cfg.llm_provider == "ollama"
+    assert cfg.translate_llm_provider == "ollama"
+    assert cfg.ollama_host == "http://127.0.0.1:11434"
+    assert cfg.ollama_model == "bonsai-2:4b"
+    assert cfg.openai_base_url == ""
+    assert cfg.openai_model == "gpt-4o"
