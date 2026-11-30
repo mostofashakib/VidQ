@@ -15,8 +15,10 @@ import {
   type EnhanceStrategy,
 } from "../api";
 import { enhancePhaseMessage, enhanceStrategyLabel, mergeServerEnhanceJobs } from "@/components/home/video-helpers";
+import { ENHANCE_STRATEGY_OPTIONS, DEFAULT_ENHANCE_STRATEGY } from "@/lib/enhance-strategies";
+import { JobStatusIcon, jobCardBorderClass, jobStatusTextClass } from "@/components/JobStatusIcon";
 import { Button } from "@/components/ui/button";
-import { Loader2, X, Check, Download, Sparkles, Clock, Ban, Trash2, RotateCw, Zap } from "lucide-react";
+import { Loader2, X, Download, Sparkles, Ban, Trash2, RotateCw, Zap } from "lucide-react";
 import Navbar from "@/components/Navbar";
 import ResultVideoPlayer from "@/components/ResultVideoPlayer";
 
@@ -34,7 +36,7 @@ export default function EnhancePage() {
   const router = useRouter();
 
   const [file, setFile] = useState<File | null>(null);
-  const [strategy, setStrategy] = useState<EnhanceStrategy>("flashvsr");
+  const [strategy, setStrategy] = useState<EnhanceStrategy>(DEFAULT_ENHANCE_STRATEGY);
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -208,46 +210,26 @@ export default function EnhancePage() {
           </div>
           {/* Strategy Selector */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-4">
-            {(
-              [
-                {
-                  id: "flashvsr" as EnhanceStrategy,
-                  title: "Best & Fast · FlashVSR+ (Base)",
-                  desc: "Default. Highest detail, fast streaming diffusion on Modal GPU + LavaSR audio.",
-                  activeClass: "border-emerald-400 bg-emerald-500/15 shadow-sm shadow-emerald-500/15",
-                  icon: <Sparkles className="w-4 h-4 text-emerald-400 shrink-0" />,
-                },
-                {
-                  id: "seedvr2" as EnhanceStrategy,
-                  title: "SeedVR2 3B",
-                  desc: "One-step diffusion restoration on Modal GPU or local + LavaSR audio.",
-                  activeClass: "border-amber-400 bg-amber-500/15 shadow-sm shadow-amber-500/15",
-                  icon: <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />,
-                },
-                {
-                  id: "realesrgan" as EnhanceStrategy,
-                  title: "Local · RealESRGAN x2+",
-                  desc: "Local 2× upscaler + LavaSR audio. Runs without cloud GPU.",
-                  activeClass: "border-indigo-400 bg-indigo-500/15 shadow-sm shadow-indigo-500/15",
-                  icon: <Zap className="w-4 h-4 text-indigo-400 shrink-0" />,
-                },
-              ] as const
-            ).map((opt) => (
+            {ENHANCE_STRATEGY_OPTIONS.map((opt) => (
               <button
                 key={opt.id}
                 type="button"
                 onClick={() => setStrategy(opt.id)}
                 className={`text-left p-3.5 rounded-2xl border transition-all cursor-pointer ${
                   strategy === opt.id
-                    ? opt.activeClass
+                    ? opt.cardActiveClass
                     : "border-white/10 bg-white/5 hover:border-white/20"
                 }`}
               >
                 <div className="flex items-center gap-2 text-sm font-semibold text-white">
-                  {opt.icon}
-                  <span>{opt.title}</span>
+                  {opt.iconKind === "zap" ? (
+                    <Zap className={`w-4 h-4 shrink-0 ${opt.iconColorClass}`} />
+                  ) : (
+                    <Sparkles className={`w-4 h-4 shrink-0 ${opt.iconColorClass}`} />
+                  )}
+                  <span>{opt.cardTitle}</span>
                 </div>
-                <p className="text-xs text-gray-400 mt-1">{opt.desc}</p>
+                <p className="text-xs text-gray-400 mt-1">{opt.description}</p>
               </button>
             ))}
           </div>
@@ -288,38 +270,10 @@ export default function EnhancePage() {
               return (
                 <div
                   key={item.localId}
-                  className={`glass-panel px-5 py-4 rounded-2xl border flex items-center gap-4 transition-all ${
-                    isDone
-                      ? "border-green-500/25"
-                      : isFailed
-                      ? "border-red-500/25"
-                      : isInterrupted
-                      ? "border-amber-500/35 bg-amber-500/5"
-                      : "border-indigo-500/20"
-                  }`}
+                  className={`glass-panel px-5 py-4 rounded-2xl border flex items-center gap-4 transition-all ${jobCardBorderClass(visualStatus)}`}
                 >
                   <div className="shrink-0">
-                    {isDone ? (
-                      <div className="w-8 h-8 rounded-full bg-green-500/15 flex items-center justify-center">
-                        <Check className="w-4 h-4 text-green-400" />
-                      </div>
-                    ) : isFailed ? (
-                      <div className="w-8 h-8 rounded-full bg-red-500/15 flex items-center justify-center">
-                        <X className="w-4 h-4 text-red-400" />
-                      </div>
-                    ) : isInterrupted ? (
-                      <div className="w-8 h-8 rounded-full bg-amber-500/15 flex items-center justify-center">
-                        <Clock className="w-4 h-4 text-amber-400" />
-                      </div>
-                    ) : isQueued ? (
-                      <div className="w-8 h-8 rounded-full bg-yellow-500/15 flex items-center justify-center">
-                        <Clock className="w-4 h-4 text-yellow-400" />
-                      </div>
-                    ) : (
-                      <div className="w-8 h-8 rounded-full bg-indigo-500/15 flex items-center justify-center">
-                        <Loader2 className="w-4 h-4 text-indigo-400 animate-spin" />
-                      </div>
-                    )}
+                    <JobStatusIcon status={visualStatus} />
                   </div>
 
                   <div className="flex-1 min-w-0">
@@ -329,19 +283,7 @@ export default function EnhancePage() {
                       </span>
                       <p className="text-sm font-medium text-white truncate">{item.filename}</p>
                     </div>
-                    <p
-                      className={`text-xs mt-0.5 ${
-                        isDone
-                          ? "text-green-400"
-                          : isFailed
-                          ? "text-red-400"
-                          : isInterrupted
-                          ? "text-amber-300"
-                          : isQueued
-                          ? "text-yellow-400"
-                          : "text-indigo-400"
-                      }`}
-                    >
+                    <p className={`text-xs mt-0.5 ${jobStatusTextClass(visualStatus)}`}>
                       {statusMessage(item)}
                     </p>
                     {(isActive || isInterrupted) && (

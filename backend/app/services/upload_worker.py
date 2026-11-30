@@ -27,6 +27,7 @@ from app.services.ffmpeg_utils import (
     run_progress_process,
 )
 from app.services.video_utils import (
+    build_spandrel_pipe_command,
     probe_video_details,
     resolve_enhance_model_path,
     spandrel_runner_path,
@@ -241,20 +242,18 @@ def _try_spandrel_upscale(
     env = os.environ.copy()
     env.pop("PYTHONPATH", None)
     result = run_progress_process(
-        cmd=[
-            python_exe,
-            runner_path,
-            "--pipe",
-            "--input", input_path,
-            "--width", str(width),
-            "--height", str(height),
-            "--fps", str(fps),
-            "--target-height", "720",
-            "--model", model_path,
-            "--batch-size", "4",
-            "--ffmpeg", ffmpeg_exe,
-            "--output", upscaled_video,
-        ],
+        cmd=build_spandrel_pipe_command(
+            python_executable=python_exe,
+            runner_path=runner_path,
+            input_path=input_path,
+            width=width,
+            height=height,
+            fps=fps,
+            target_height=720,
+            model_path=model_path,
+            ffmpeg_exe=ffmpeg_exe,
+            output_path=upscaled_video,
+        ),
         job=job,
         lock=_lock,
         popen=subprocess.Popen,

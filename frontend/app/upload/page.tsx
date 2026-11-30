@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useAuth } from "../auth-context";
 import { useJobs, type UploadJob } from "../jobs-context";
 import { downloadBlob, videoDownloadName } from "../job-utils";
+import { formatDuration } from "@/components/home/video-helpers";
 import {
   uploadVideo, getUploadJob, cancelUploadJob,
   listUploadedVideos, deleteVideo, deleteAllUploadVideos, downloadVideo,
@@ -82,14 +83,6 @@ export default function UploadPage() {
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, jobs]);
-
-
-  function formatDuration(seconds?: number) {
-    if (!seconds || isNaN(seconds)) return "Unknown";
-    const m = Math.floor(seconds / 60);
-    const s = Math.round(seconds % 60);
-    return `${m}:${s.toString().padStart(2, "0")}`;
-  }
 
   function updateJob(localId: string, patch: Partial<UploadJob>) {
     setJobs((prev) => prev.map((j) => j.localId === localId ? { ...j, ...patch } : j));

@@ -41,20 +41,20 @@ def test_upload_job_completes_and_video_appears(client):
             files={"file": ("myvid.mp4", io.BytesIO(_fake_mp4_bytes()), "video/mp4")},
             headers=AUTH,
         )
-    assert r.status_code == 200
-    job_id = r.json()["job_id"]
+        assert r.status_code == 200
+        job_id = r.json()["job_id"]
 
-    # Poll until done (max 5s)
-    deadline = time.time() + 5
-    status_data = {}
-    while time.time() < deadline:
-        r2 = client.get(f"/upload-jobs/{job_id}", headers=AUTH)
-        status_data = r2.json()
-        if status_data["status"] != "processing":
-            break
-        time.sleep(0.05)
+        # Poll until done (max 5s) while mocks remain active
+        deadline = time.time() + 5
+        status_data = {}
+        while time.time() < deadline:
+            r2 = client.get(f"/upload-jobs/{job_id}", headers=AUTH)
+            status_data = r2.json()
+            if status_data["status"] in ("done", "failed", "cancelled"):
+                break
+            time.sleep(0.05)
 
-    assert status_data["status"] == "done"
+    assert status_data["status"] == "done", status_data
     assert status_data["video_id"] is not None
 
     r3 = client.get("/upload-videos", headers=AUTH)

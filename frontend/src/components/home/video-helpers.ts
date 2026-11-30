@@ -1,4 +1,5 @@
 import type { DownloadJob, EnhanceJobData, EnhanceJobItem, TranslateJobData, TranslateJobItem } from "@/app/jobs-context";
+import { enhanceStrategyMeta } from "@/lib/enhance-strategies";
 import type { Video, VideoDimensions } from "./types";
 
 export const PAGE_SIZE = 20;
@@ -14,10 +15,13 @@ export const STATUS_STYLES: Record<DownloadJob["status"], string> = {
   cancelled:  "bg-gray-500/20 text-gray-400",
 };
 
-export function formatDuration(seconds?: number): string {
-  if (!seconds || isNaN(seconds)) return "Unknown";
-  const m = Math.floor(seconds / 60);
-  const s = Math.round(seconds % 60);
+export function formatDuration(seconds?: number | null, fallback = "Unknown"): string {
+  if (!seconds || isNaN(seconds)) return fallback;
+  const total = Math.round(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}:${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}`;
   return `${m}:${s.toString().padStart(2, "0")}`;
 }
 
@@ -48,15 +52,7 @@ export function translatePhaseMessage(data: TranslateJobData): string {
 }
 
 export function enhanceStrategyLabel(strategy?: string): string {
-  switch (strategy) {
-    case "seedvr2":
-      return "SeedVR2 3B";
-    case "realesrgan":
-      return "RealESRGAN x2+";
-    case "flashvsr":
-    default:
-      return "FlashVSR+ (Base)";
-  }
+  return enhanceStrategyMeta(strategy).shortLabel;
 }
 
 export function mergeServerEnhanceJobs(

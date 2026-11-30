@@ -49,6 +49,37 @@ def spandrel_runner_path() -> str:
     return str(backend_dir / "scripts" / "realesrgan_python_runner.py")
 
 
+def build_spandrel_pipe_command(
+    *,
+    python_executable: str,
+    input_path: str,
+    output_path: str,
+    model_path: str,
+    width: int,
+    height: int,
+    fps: float,
+    target_height: int,
+    ffmpeg_exe: str,
+    batch_size: int = 4,
+    runner_path: Optional[str] = None,
+) -> list[str]:
+    """Build the piped Spandrel video upscale subprocess command."""
+    return [
+        python_executable,
+        runner_path or spandrel_runner_path(),
+        "--pipe",
+        "--input", input_path,
+        "--width", str(width),
+        "--height", str(height),
+        "--fps", str(fps),
+        "--target-height", str(target_height),
+        "--model", model_path,
+        "--batch-size", str(batch_size),
+        "--ffmpeg", ffmpeg_exe,
+        "--output", output_path,
+    ]
+
+
 def probe_video_details(video_path: str) -> tuple[int, int, float, str] | None:
     """Return (width, height, fps, codec_name) via ffmpeg -i probe, or None if unable."""
     try:

@@ -11,8 +11,9 @@ import {
   cancelCombineJob,
   CombineJobData,
 } from "../api";
+import { JobStatusIcon, jobCardBorderClass, jobStatusTextClass } from "@/components/JobStatusIcon";
 import { Button } from "@/components/ui/button";
-import { Loader2, X, Check, Download, Film, Clock, Ban, ChevronUp, ChevronDown, Trash2 } from "lucide-react";
+import { Loader2, X, Download, Film, Ban, ChevronUp, ChevronDown, Trash2 } from "lucide-react";
 import Navbar from "@/components/Navbar";
 import ResultVideoPlayer from "@/components/ResultVideoPlayer";
 
@@ -239,47 +240,15 @@ export default function CombinePage() {
               return (
                 <div
                   key={item.localId}
-                  className={`glass-panel px-5 py-4 rounded-2xl border flex items-center gap-4 transition-all ${
-                    isDone
-                      ? "border-green-500/25"
-                      : isFailed
-                      ? "border-red-500/25"
-                      : "border-indigo-500/20"
-                  }`}
+                  className={`glass-panel px-5 py-4 rounded-2xl border flex items-center gap-4 transition-all ${jobCardBorderClass(visualStatus)}`}
                 >
                   <div className="shrink-0">
-                    {isDone ? (
-                      <div className="w-8 h-8 rounded-full bg-green-500/15 flex items-center justify-center">
-                        <Check className="w-4 h-4 text-green-400" />
-                      </div>
-                    ) : isFailed ? (
-                      <div className="w-8 h-8 rounded-full bg-red-500/15 flex items-center justify-center">
-                        <X className="w-4 h-4 text-red-400" />
-                      </div>
-                    ) : isQueued ? (
-                      <div className="w-8 h-8 rounded-full bg-yellow-500/15 flex items-center justify-center">
-                        <Clock className="w-4 h-4 text-yellow-400" />
-                      </div>
-                    ) : (
-                      <div className="w-8 h-8 rounded-full bg-indigo-500/15 flex items-center justify-center">
-                        <Loader2 className="w-4 h-4 text-indigo-400 animate-spin" />
-                      </div>
-                    )}
+                    <JobStatusIcon status={visualStatus} />
                   </div>
 
                   <div className="flex-1 min-w-0">
                     <p className="text-sm font-medium text-white truncate">{item.label}</p>
-                    <p
-                      className={`text-xs mt-0.5 ${
-                        isDone
-                          ? "text-green-400"
-                          : isFailed
-                          ? "text-red-400"
-                          : isQueued
-                          ? "text-yellow-400"
-                          : "text-indigo-400"
-                      }`}
-                    >
+                    <p className={`text-xs mt-0.5 ${jobStatusTextClass(visualStatus)}`}>
                       {statusMessage(item)}
                     </p>
                     {isActive && (

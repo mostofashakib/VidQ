@@ -116,16 +116,24 @@ def _make_fake_popen(progress_lines=None):
     """FakePopen that writes a real output file so the worker considers ffmpeg successful."""
     if progress_lines is None:
         progress_lines = ["out_time=00:00:05.000000\n", "progress=end\n"]
+    imageio_ffmpeg.get_ffmpeg_exe()
 
     class FakePopen:
         def __init__(self, cmd, stdout=None, stderr=None, text=None,
                      encoding=None, errors=None, bufsize=None, **kwargs):
-            # Write fake output so size > 1000 check passes
-            with open(cmd[-1], "wb") as f:
-                f.write(b"fake-mp4-data" * 200)
+            # Write fake output so size > 1000 check passes (only when cmd[-1] is a file path)
+            if cmd and not str(cmd[-1]).startswith("-"):
+                with open(cmd[-1], "wb") as f:
+                    f.write(b"fake-mp4-data" * 200)
             self.stdout = iter(progress_lines)
             self.stderr = iter([])
             self.returncode = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
 
         def wait(self):
             return self.returncode

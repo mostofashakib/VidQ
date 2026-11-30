@@ -6,6 +6,29 @@ const API_URL =
     ? "http://127.0.0.1:8000"
     : "http://localhost:8000");
 
+function authHeaders(token: string): Record<string, string> {
+  return { Authorization: `Bearer ${token}` };
+}
+
+async function postFormWithProgress<T>(
+  endpoint: string,
+  form: FormData,
+  token: string,
+  onUploadProgress?: (percent: number) => void,
+  signal?: AbortSignal,
+): Promise<T> {
+  const res = await axios.post(`${API_URL}${endpoint}`, form, {
+    headers: authHeaders(token),
+    signal,
+    onUploadProgress: (e) => {
+      if (onUploadProgress && e.total) {
+        onUploadProgress(Math.round((e.loaded / e.total) * 100));
+      }
+    },
+  });
+  return res.data;
+}
+
 export async function login(password: string) {
   const res = await axios.post(`${API_URL}/auth/login`, { password });
   return res.data.token as string;
@@ -158,17 +181,7 @@ export async function uploadVideo(
 ): Promise<UploadJobData> {
   const form = new FormData();
   form.append("file", file);
-
-  const res = await axios.post(`${API_URL}/upload-video`, form, {
-    headers: { Authorization: `Bearer ${token}` },
-    signal,
-    onUploadProgress: (e) => {
-      if (onProgress && e.total) {
-        onProgress(Math.round((e.loaded / e.total) * 100));
-      }
-    },
-  });
-  return res.data;
+  return postFormWithProgress<UploadJobData>("/upload-video", form, token, onProgress, signal);
 }
 
 export async function getUploadJob(token: string, jobId: string): Promise<UploadJobData> {
@@ -229,16 +242,7 @@ export async function startCombineJob(
 ): Promise<CombineJobData> {
   const form = new FormData();
   files.forEach((f) => form.append("files", f));
-  const res = await axios.post(`${API_URL}/combine-video`, form, {
-    headers: { Authorization: `Bearer ${token}` },
-    signal,
-    onUploadProgress: (e) => {
-      if (onUploadProgress && e.total) {
-        onUploadProgress(Math.round((e.loaded / e.total) * 100));
-      }
-    },
-  });
-  return res.data;
+  return postFormWithProgress<CombineJobData>("/combine-video", form, token, onUploadProgress, signal);
 }
 
 export async function getCombineJob(token: string, jobId: string): Promise<CombineJobData> {
@@ -276,16 +280,7 @@ export async function startTranslateJob(
 ): Promise<TranslateJobData> {
   const form = new FormData();
   form.append("file", file);
-  const res = await axios.post(`${API_URL}/translate-video`, form, {
-    headers: { Authorization: `Bearer ${token}` },
-    signal,
-    onUploadProgress: (e) => {
-      if (onUploadProgress && e.total) {
-        onUploadProgress(Math.round((e.loaded / e.total) * 100));
-      }
-    },
-  });
-  return res.data;
+  return postFormWithProgress<TranslateJobData>("/translate-video", form, token, onUploadProgress, signal);
 }
 
 export async function getTranslateJob(token: string, jobId: string): Promise<TranslateJobData> {
@@ -332,15 +327,7 @@ export async function startTrimJob(
   form.append("file", file);
   form.append("start_time", String(startTime));
   form.append("end_time", String(endTime));
-  const res = await axios.post(`${API_URL}/trim-video`, form, {
-    headers: { Authorization: `Bearer ${token}` },
-    onUploadProgress: (e) => {
-      if (onUploadProgress && e.total) {
-        onUploadProgress(Math.round((e.loaded / e.total) * 100));
-      }
-    },
-  });
-  return res.data;
+  return postFormWithProgress<TrimJobData>("/trim-video", form, token, onUploadProgress);
 }
 
 export async function getTrimJob(token: string, jobId: string): Promise<TrimJobData> {
@@ -385,15 +372,7 @@ export async function startEnhanceJob(
   const form = new FormData();
   form.append("file", file);
   form.append("strategy", strategy);
-  const res = await axios.post(`${API_URL}/enhance-video`, form, {
-    headers: { Authorization: `Bearer ${token}` },
-    onUploadProgress: (e) => {
-      if (onUploadProgress && e.total) {
-        onUploadProgress(Math.round((e.loaded / e.total) * 100));
-      }
-    },
-  });
-  return res.data;
+  return postFormWithProgress<EnhanceJobData>("/enhance-video", form, token, onUploadProgress);
 }
 
 export async function listEnhanceJobs(token: string): Promise<EnhanceJobData[]> {

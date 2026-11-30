@@ -1,10 +1,11 @@
 "use client";
 
-import { Check, X, Loader2, Download, Captions, Sparkles, Clock, RotateCw } from "lucide-react";
+import { Check, X, Loader2, Download, Captions, Sparkles, RotateCw } from "lucide-react";
 import type { DownloadJob, EnhanceJobItem, TranslateJobItem } from "@/app/jobs-context";
 import { triggerFileDownload } from "@/app/job-utils";
 import { RecordingTimer, RecordingProgress } from "./RecordingProgress";
 import { translatePhaseMessage, enhancePhaseMessage, enhanceStrategyLabel } from "./video-helpers";
+import { JobStatusIcon, jobStatusTextClass } from "@/components/JobStatusIcon";
 
 interface ActivePipelinesDashboardProps {
   downloads: DownloadJob[];
@@ -269,23 +270,7 @@ export function ActivePipelinesDashboard({
             }`}
           >
             <div className="shrink-0">
-              {isDone ? (
-                <div className="w-8 h-8 rounded-full bg-green-500/15 flex items-center justify-center">
-                  <Check className="w-4 h-4 text-green-400" />
-                </div>
-              ) : isFailed ? (
-                <div className="w-8 h-8 rounded-full bg-red-500/15 flex items-center justify-center">
-                  <X className="w-4 h-4 text-red-400" />
-                </div>
-              ) : isInterrupted ? (
-                <div className="w-8 h-8 rounded-full bg-amber-500/15 flex items-center justify-center">
-                  <Clock className="w-4 h-4 text-amber-400" />
-                </div>
-              ) : (
-                <div className="w-8 h-8 rounded-full bg-indigo-500/15 flex items-center justify-center">
-                  <Loader2 className="w-4 h-4 text-indigo-400 animate-spin" />
-                </div>
-              )}
+              <JobStatusIcon status={ej.data.status} />
             </div>
 
             <div className="flex-1 min-w-0">
@@ -295,17 +280,7 @@ export function ActivePipelinesDashboard({
                 </span>
                 <p className="text-sm font-medium text-white truncate">{ej.filename}</p>
               </div>
-              <p
-                className={`text-xs mt-1 ${
-                  isDone
-                    ? "text-green-400"
-                    : isFailed
-                    ? "text-red-400"
-                    : isInterrupted
-                    ? "text-amber-300"
-                    : "text-indigo-300"
-                }`}
-              >
+              <p className={`text-xs mt-1 ${jobStatusTextClass(ej.data.status)}`}>
                 {enhancePhaseMessage(ej.data)}
               </p>
               {!isDone && !isFailed && (

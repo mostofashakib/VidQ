@@ -7,6 +7,7 @@ import { Card, CardHeader, CardTitle, CardContent, CardFooter } from "@/componen
 import { Button } from "@/components/ui/button";
 import type { Video, VideoDimensions } from "./types";
 import { canRenderThumbnail, detectVideoBadges, formatDuration } from "./video-helpers";
+import { ENHANCE_STRATEGY_OPTIONS } from "@/lib/enhance-strategies";
 import type { EnhanceJobItem, EnhanceStrategy, TranslateJobItem } from "@/app/jobs-context";
 
 interface VideoCardProps {
@@ -111,45 +112,25 @@ export function VideoCard({
             </span>
           ) : choosingStrategy ? (
             <div className="inline-flex flex-wrap items-center gap-1 rounded-full bg-white/5 border border-white/15 px-1.5 py-0.5">
-              {(
-                [
-                  {
-                    id: "flashvsr" as EnhanceStrategy,
-                    label: "FlashVSR+",
-                    title: "Best quality & fast diffusion restoration (FlashVSR+ Base on Modal GPU, default)",
-                    classes: "bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-200 border-emerald-500/30",
-                    icon: <Sparkles className="w-2.5 h-2.5 text-emerald-300" />,
-                  },
-                  {
-                    id: "seedvr2" as EnhanceStrategy,
-                    label: "SeedVR2",
-                    title: "Diffusion restoration (SeedVR2 3B on Modal GPU or local)",
-                    classes: "bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 border-amber-500/30",
-                    icon: <Sparkles className="w-2.5 h-2.5 text-amber-300" />,
-                  },
-                  {
-                    id: "realesrgan" as EnhanceStrategy,
-                    label: "RealESRGAN",
-                    title: "Local 2× AI upscale (RealESRGAN_x2plus)",
-                    classes: "bg-indigo-500/20 hover:bg-indigo-500/35 text-indigo-200 border-indigo-500/30",
-                    icon: <Zap className="w-2.5 h-2.5 text-indigo-300" />,
-                  },
-                ] as const
-              ).map((opt) => (
+              {ENHANCE_STRATEGY_OPTIONS.map((opt) => (
                 <button
                   key={opt.id}
                   type="button"
-                  title={opt.title}
+                  title={opt.tooltip}
                   disabled={isBusy || isEnhancing}
                   onClick={(e) => {
                     e.stopPropagation();
                     setChoosingStrategy(false);
                     onStartUpscale(video, opt.id);
                   }}
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border cursor-pointer ${opt.classes}`}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border cursor-pointer ${opt.pillClass}`}
                 >
-                  {opt.icon}
-                  {opt.label}
+                  {opt.iconKind === "zap" ? (
+                    <Zap className={`w-2.5 h-2.5 ${opt.iconColorClass}`} />
+                  ) : (
+                    <Sparkles className={`w-2.5 h-2.5 ${opt.iconColorClass}`} />
+                  )}
+                  {opt.pillLabel}
                 </button>
               ))}
               <button

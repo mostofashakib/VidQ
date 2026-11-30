@@ -209,5 +209,43 @@ def run_progress_process(
     )
 
 
+def probe_video_summary(path: str) -> tuple[float, float, int, int]:
+    """Return (fps, duration_seconds, width, height) via ffmpeg -i probe.
+
+    Raises RuntimeError if video duration cannot be parsed.
+    """
+    stderr = _probe_output(path)
+    fps_match = re.search(r"(\d+(?:\.\d+)?)\s*fps", stderr)
+    fps = float(fps_match.group(1)) if fps_match else 30.0
+
+    dur_match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", stderr)
+    if not dur_match:
+        raise RuntimeError("Could not parse video duration")
+    hours, minutes, seconds = int(dur_match.group(1)), int(dur_match.group(2)), float(dur_match.group(3))
+    duration = hours * 3600 + minutes * 60 + seconds
+
+    dim_match = re.search(r"Video:.*?(\d{2,5})x(\d{2,5})", stderr)
+    width = int(dim_match.group(1)) if dim_match else 640
+    height = int(dim_match.group(2)) if dim_match else 480
+    return fps, duration, width, height
+
+
+def build_concat_mux_command(
+    *,
+    ffmpeg_exe: str,
+    concat_list_path: str,
+    output_path: str,
+    audio_path: Optional[str] = None,
+) -> list[str]:
+    """Build an ffmpeg concat command that optionally muxes a restored audio stream."""
+    cmd = [ffmpeg_exe, "-y", "-f", "concat", "-safe", "0", "-i", concat_list_path]
+    if audio_path:
+        cmd.extend(["-i", audio_path, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "copy"])
+    else:
+        cmd.extend(["-c", "copy"])
+    cmd.append(output_path)
+    return cmd
+
+
 def output_file_is_valid(path: str, min_size: int = 1000) -> bool:
     return os.path.exists(path) and os.path.getsize(path) >= min_size

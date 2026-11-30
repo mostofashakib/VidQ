@@ -8,6 +8,7 @@ import { useAuth } from "../auth-context";
 import { useJobs } from "../jobs-context";
 import { errorMessage, useSearch } from "../search-context";
 import { createLocalId, queuedDownloadRows } from "../job-utils";
+import { formatDuration } from "@/components/home/video-helpers";
 import { extractVideo, playSearchResult, type PlayData, type SearchResultItem } from "../api";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -25,16 +26,6 @@ const PHASE_LABELS: Record<string, string> = {
   refining: "Searching again with what the best matches are called…",
   comparing: "Checking results for the same video on other sites…",
 };
-
-function formatDuration(seconds: number | null): string {
-  if (!seconds) return "";
-  const total = Math.round(seconds);
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-  return `${m}:${String(s).padStart(2, "0")}`;
-}
 
 function siteName(url: string): string {
   try {
@@ -182,7 +173,7 @@ export default function SearchPage() {
                     )}
                     {result.duration ? (
                       <span className="absolute bottom-2 right-2 bg-black/75 text-xs px-2 py-0.5 rounded-md">
-                        {formatDuration(result.duration)}
+                        {formatDuration(result.duration, "")}
                       </span>
                     ) : null}
                   </a>
