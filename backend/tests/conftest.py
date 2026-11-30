@@ -17,6 +17,8 @@ os.environ.setdefault("AUTH_ENABLED", "false")
 os.environ.setdefault("CORS_ORIGINS", "http://localhost:3000")
 os.environ.setdefault("TEMP_STORAGE_DIR", tempfile.mkdtemp(prefix="vidq_test_"))
 os.environ.setdefault("BASE_URL", "http://localhost:8000")
+os.environ.setdefault("ENHANCE_DEFAULT_STRATEGY", "realesrgan")
+os.environ.setdefault("SEEDVR2_RUNNER", "local")
 
 import pytest
 from fastapi.testclient import TestClient

@@ -2,12 +2,12 @@
 
 import { useState } from "react";
 import Image from "next/image";
-import { Download, Trash, Check, Loader2, Captions, Sparkles, Clock } from "lucide-react";
+import { Download, Trash, Check, Loader2, Captions, Sparkles, Clock, X, Zap } from "lucide-react";
 import { Card, CardHeader, CardTitle, CardContent, CardFooter } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import type { Video, VideoDimensions } from "./types";
 import { canRenderThumbnail, detectVideoBadges, formatDuration } from "./video-helpers";
-import type { EnhanceJobItem, TranslateJobItem } from "@/app/jobs-context";
+import type { EnhanceJobItem, EnhanceStrategy, TranslateJobItem } from "@/app/jobs-context";
 
 interface VideoCardProps {
   video: Video;
@@ -16,7 +16,7 @@ interface VideoCardProps {
   translateJobs: TranslateJobItem[];
   actionPendingId: number | null;
   onLoadedMetadata: (videoId: number, width: number, height: number) => void;
-  onStartUpscale: (video: Video) => void;
+  onStartUpscale: (video: Video, strategy?: EnhanceStrategy) => void;
   onStartSubtitle: (video: Video) => void;
   onDelete: (id: number) => void;
 }
@@ -33,6 +33,7 @@ export function VideoCard({
   onDelete,
 }: VideoCardProps) {
   const [downloading, setDownloading] = useState(false);
+  const [choosingStrategy, setChoosingStrategy] = useState(false);
 
   const {
     metaHeight,
@@ -108,18 +109,60 @@ export function VideoCard({
               <Loader2 className="w-3 h-3 text-indigo-400 animate-spin" />
               Upscaling…
             </span>
+          ) : choosingStrategy ? (
+            <div className="inline-flex items-center gap-1 rounded-full bg-white/5 border border-white/15 px-1.5 py-0.5">
+              <button
+                type="button"
+                title="Best quality diffusion restoration (SeedVR2 3B on Modal GPU, default)"
+                disabled={isBusy || isEnhancing}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setChoosingStrategy(false);
+                  onStartUpscale(video, "seedvr2");
+                }}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 border border-amber-500/30 cursor-pointer"
+              >
+                <Sparkles className="w-2.5 h-2.5 text-amber-300" />
+                SeedVR2
+              </button>
+              <button
+                type="button"
+                title="Fast 2× local AI upscale (RealESRGAN_x2plus)"
+                disabled={isBusy || isEnhancing}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setChoosingStrategy(false);
+                  onStartUpscale(video, "realesrgan");
+                }}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-indigo-500/20 hover:bg-indigo-500/35 text-indigo-200 border border-indigo-500/30 cursor-pointer"
+              >
+                <Zap className="w-2.5 h-2.5 text-indigo-300" />
+                Fast
+              </button>
+              <button
+                type="button"
+                title="Close upscale options"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setChoosingStrategy(false);
+                }}
+                className="text-gray-400 hover:text-white p-0.5 cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
           ) : (
             <button
               type="button"
               title={
                 isLowRes
-                  ? `Low resolution (${metaHeight}p). Click to upscale to 720p+ and restore audio`
-                  : "Click to upscale video quality & restore audio"
+                  ? `Low resolution (${metaHeight}p). Choose Fast (RealESRGAN) or Best (SeedVR2 3B)`
+                  : "Choose Fast (RealESRGAN) or Best (SeedVR2 3B) upscale"
               }
               disabled={isBusy || isEnhancing}
               onClick={(e) => {
                 e.stopPropagation();
-                onStartUpscale(video);
+                setChoosingStrategy(true);
               }}
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-medium transition-all cursor-pointer border ${
                 isLowRes

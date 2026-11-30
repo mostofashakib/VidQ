@@ -11,8 +11,8 @@ import {
   type ReactNode,
   type SetStateAction,
 } from "react";
-import type { CombineJobData, EnhanceJobData, TranslateJobData, TrimJobData } from "./api";
-export type { CombineJobData, EnhanceJobData, TranslateJobData, TrimJobData };
+import type { CombineJobData, EnhanceJobData, EnhanceStrategy, TranslateJobData, TrimJobData } from "./api";
+export type { CombineJobData, EnhanceJobData, EnhanceStrategy, TranslateJobData, TrimJobData };
 
 // ── Shared job types ───────────────────────────────────────────────────────────
 

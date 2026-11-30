@@ -5,11 +5,12 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 import logging
 import signal
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
-from typing import Optional
+from typing import Any, Optional
 from pathlib import Path
 
 import imageio_ffmpeg
@@ -20,6 +21,25 @@ from app.services.audio_restore import (
     resolve_enhance_python,
     restore_audio_to_m4a,
 )
+from app.services.checkpoint_store import (
+    CleanupReport,
+    checkpoint_dir_for,
+    cleanup_stale_storage,
+    collect_protected_filenames,
+    compute_checkpoint_key,
+    is_manifest_stale,
+    prepare_checkpoint,
+    read_manifest,
+    remove_checkpoint,
+    update_checkpoint_manifest,
+    valid_completed_chunks,
+)
+from app.services.video_utils import (
+    detect_letterbox_crop,
+    resolve_enhance_model_path,
+    spandrel_runner_path,
+)
+from app.services.modal_seedvr2 import modal_auth_available, run_modal_seedvr2_chunk
 from app.services.ffmpeg_utils import ProcessRunResult, run_progress_process
 from app.services.global_semaphore import global_job_semaphore
 from app.services.worker_runtime import (
@@ -37,6 +57,7 @@ logger = logging.getLogger("EnhanceWorker")
 MAX_WORKERS = 5
 CHUNK_DURATION = 60
 MAX_CHUNK_WORKERS = 5
+VALID_ENHANCE_STRATEGIES = ("realesrgan", "seedvr2")
 
 _jobs: dict[str, "EnhanceJob"] = {}
 _lock = threading.Lock()
@@ -44,17 +65,42 @@ _task_queue: queue.Queue = queue.Queue()
 _pool_state = WorkerPoolState()
 
 
+def normalize_strategy(strategy: Optional[str]) -> str:
+    """Validate and normalize an enhance strategy name."""
+    if strategy is None or not str(strategy).strip():
+        return get_settings().enhance_default_strategy
+    normalized = str(strategy).lower().strip()
+    if normalized not in VALID_ENHANCE_STRATEGIES:
+        raise ValueError(f"Unsupported enhance strategy {strategy!r}; choose from {', '.join(VALID_ENHANCE_STRATEGIES)}")
+    return normalized
+
+
 class EnhanceJob:
-    def __init__(self, job_id: str, input_path: str, title: Optional[str] = None, cleanup_input: bool = True):
+    def __init__(
+        self,
+        job_id: str,
+        input_path: str,
+        title: Optional[str] = None,
+        cleanup_input: bool = True,
+        strategy: Optional[str] = None,
+    ):
         self.job_id = job_id
         self.input_path = input_path
         self.title = title
         self.cleanup_input = cleanup_input
-        self.status = "queued"   # queued | processing | done | failed | cancelled
-        self.phase = "queued"    # queued | splitting | enhancing N/M | assembling | done
+        self.strategy = normalize_strategy(strategy)
+        self.status = "queued"   # queued | processing | interrupted | done | failed | cancelled
+        self.phase = "queued"    # queued | splitting | enhancing N/M | paused (N/M) | assembling | done
         self.progress: int = 0
         self.error: Optional[str] = None
         self.result_url: Optional[str] = None
+        self.resumed_chunks: int = 0
+        self.total_chunks: int = 0
+        self.completed_chunks: int = 0
+        self.resumable: bool = False
+        self.expires_at: Optional[float] = None
+        self.checkpoint_key: Optional[str] = None
+        self.checkpoint_dir: Optional[str] = None
         self._proc: Optional[subprocess.Popen] = None
         self._procs: set[subprocess.Popen] = set()
 
@@ -105,19 +151,55 @@ def _resolve_real_esrgan_python(configured_path: str = "") -> Optional[str]:
 def _resolve_real_esrgan_model_path(
     configured_path: str = "",
 ) -> Optional[str]:
+    return resolve_enhance_model_path(configured_path)
+
+
+def _seedvr2_install_message() -> str:
+    return (
+        "SeedVR2 3B is not configured. Run ./setup.sh (without SKIP_SEEDVR2=1), "
+        "or set SEEDVR2_PYTHON, SEEDVR2_CLI_PATH, and SEEDVR2_MODEL_DIR."
+    )
+
+
+def _resolve_seedvr2_python(configured_path: str = "") -> Optional[str]:
     candidates = []
     if configured_path:
         candidates.append(str(Path(configured_path).expanduser()))
 
     backend_dir = Path(__file__).resolve().parent.parent.parent
-    models_dir = backend_dir / "models" / "realesrgan"
     candidates.extend([
-        str(models_dir / "2xNomosUni_compact_multijpg_ldl.safetensors"),
-        str(models_dir / "RealESRGAN_x4plus.pth"),
+        str(backend_dir / ".seedvr2-venv" / "bin" / "python"),
+        str(backend_dir / ".realesrgan-venv" / "bin" / "python"),
+        str(backend_dir / ".venv" / "bin" / "python"),
     ])
+    for candidate in candidates:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
 
+
+def _resolve_seedvr2_cli_path(configured_path: str = "") -> Optional[str]:
+    candidates = []
+    if configured_path:
+        candidates.append(str(Path(configured_path).expanduser()))
+
+    backend_dir = Path(__file__).resolve().parent.parent.parent
+    candidates.append(str(backend_dir / "vendor" / "seedvr2" / "inference_cli.py"))
     for candidate in candidates:
         if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _resolve_seedvr2_model_dir(configured_path: str = "") -> Optional[str]:
+    candidates = []
+    if configured_path:
+        candidates.append(str(Path(configured_path).expanduser()))
+
+    backend_dir = Path(__file__).resolve().parent.parent.parent
+    candidates.append(str(backend_dir / "models" / "seedvr2"))
+    for candidate in candidates:
+        if os.path.isdir(candidate):
             return candidate
     return None
 
@@ -177,8 +259,133 @@ def _worker_loop() -> None:
             _task_queue.task_done()
 
 
+def _prune_expired_checkpoints_and_jobs(now: Optional[float] = None) -> None:
+    """Remove expired checkpoint directories and drop stale interrupted jobs."""
+    settings = get_settings()
+    current_time = now if now is not None else time.time()
+    ttl = settings.enhance_checkpoint_ttl_seconds
+    expired_ids: list[str] = []
+    ckpt_dirs_to_remove: list[Path] = []
+    cleanup_inputs: list[str] = []
+
+    with _lock:
+        for job_id, job in list(_jobs.items()):
+            if job.status in ("queued", "processing", "done"):
+                continue
+            if job.expires_at is not None and current_time >= job.expires_at:
+                job.resumable = False
+                if job.checkpoint_dir:
+                    ckpt_dirs_to_remove.append(Path(job.checkpoint_dir))
+                if job.cleanup_input and job.input_path:
+                    cleanup_inputs.append(job.input_path)
+                if job.status == "interrupted":
+                    expired_ids.append(job_id)
+        for job_id in expired_ids:
+            _jobs.pop(job_id, None)
+
+    for ckpt_dir in ckpt_dirs_to_remove:
+        remove_checkpoint(ckpt_dir)
+    if cleanup_inputs:
+        cleanup_paths(cleanup_inputs)
+
+    with _lock:
+        active_keys = {
+            job.checkpoint_key
+            for job in _jobs.values()
+            if job.checkpoint_key and job.status in ("queued", "processing")
+        }
+    cleanup_stale_storage(
+        settings.temp_storage_dir,
+        checkpoint_ttl_seconds=ttl,
+        temp_storage_ttl_seconds=settings.temp_storage_ttl_seconds,
+        now=current_time,
+        protected_filenames=collect_protected_filenames(),
+        active_checkpoint_keys=active_keys,
+        remove_orphan_work_dirs=False,
+    )
+
+
+def _register_resumable_manifest(manifest: dict[str, Any], temp_storage_dir: str) -> EnhanceJob:
+    job_id = str(manifest.get("job_id") or new_job_id())
+    ckpt_key = str(manifest["checkpoint_key"])
+    ckpt_dir = checkpoint_dir_for(temp_storage_dir, ckpt_key)
+    total_chunks = int(manifest.get("total_chunks") or 0)
+    completed = valid_completed_chunks(ckpt_dir, total_chunks, manifest.get("completed_chunks"))
+    job = EnhanceJob(
+        job_id=job_id,
+        input_path=str(manifest.get("source_path") or ""),
+        title=manifest.get("title"),
+        cleanup_input=bool(manifest.get("cleanup_input", True)),
+        strategy=normalize_strategy(manifest.get("strategy")),
+    )
+    status = str(manifest.get("status") or "interrupted")
+    job.status = status if status in ("interrupted", "failed") else "interrupted"
+    job.error = manifest.get("error")
+    job.total_chunks = total_chunks
+    job.completed_chunks = len(completed)
+    job.resumed_chunks = len(completed)
+    job.resumable = True
+    job.expires_at = manifest.get("expires_at")
+    job.checkpoint_key = ckpt_key
+    job.checkpoint_dir = str(ckpt_dir)
+    if total_chunks > 0:
+        job.progress = 5 + int((len(completed) / total_chunks) * 85)
+        job.phase = f"paused ({len(completed)}/{total_chunks} chunks)"
+    else:
+        job.progress = 0
+        job.phase = "paused"
+    return job
+
+
+def reconcile_checkpoints_on_startup(now: Optional[float] = None) -> CleanupReport:
+    """Purge stale checkpoints/temp videos on startup and surface valid resumable jobs."""
+    settings = get_settings()
+    os.makedirs(settings.temp_storage_dir, exist_ok=True)
+    with _lock:
+        active_keys = {
+            job.checkpoint_key
+            for job in _jobs.values()
+            if job.checkpoint_key and job.status in ("queued", "processing")
+        }
+    report = cleanup_stale_storage(
+        settings.temp_storage_dir,
+        checkpoint_ttl_seconds=settings.enhance_checkpoint_ttl_seconds,
+        temp_storage_ttl_seconds=settings.temp_storage_ttl_seconds,
+        now=now,
+        protected_filenames=collect_protected_filenames(),
+        active_checkpoint_keys=active_keys,
+        remove_orphan_work_dirs=True,
+    )
+    with _lock:
+        for manifest in report.resumable_manifests:
+            job_id = str(manifest.get("job_id") or "")
+            existing = _jobs.get(job_id)
+            if existing and existing.status in ("queued", "processing"):
+                continue
+            restored = _register_resumable_manifest(manifest, settings.temp_storage_dir)
+            _jobs[restored.job_id] = restored
+    if report.removed_checkpoints or report.removed_temp_entries or report.resumable_manifests:
+        logger.info(
+            "Startup temp cleanup: removed %d stale checkpoints, %d stale temp entries, %d resumable checkpoints kept",
+            len(report.removed_checkpoints),
+            len(report.removed_temp_entries),
+            len(report.resumable_manifests),
+        )
+    return report
+
+
 def get_job(job_id: str) -> Optional[EnhanceJob]:
-    return get_registered_job(_jobs, _lock, job_id)
+    job = get_registered_job(_jobs, _lock, job_id)
+    if job and job.expires_at is not None and job.status in ("interrupted", "failed") and time.time() >= job.expires_at:
+        _prune_expired_checkpoints_and_jobs()
+        return get_registered_job(_jobs, _lock, job_id)
+    return job
+
+
+def list_jobs() -> list[EnhanceJob]:
+    _prune_expired_checkpoints_and_jobs()
+    with _lock:
+        return list(reversed(list(_jobs.values())))
 
 
 def _kill_job_processes(job: EnhanceJob) -> None:
@@ -199,21 +406,96 @@ def _kill_job_processes(job: EnhanceJob) -> None:
 
 
 def cancel_job(job_id: str) -> bool:
+    ckpt_dir: Optional[str] = None
+    cleanup_input_path: Optional[str] = None
+    was_idle = False
     with _lock:
         job = _jobs.get(job_id)
-        if not job or job.status in ("done", "failed", "cancelled"):
+        if not job or job.status in ("done", "cancelled"):
             return False
+        if job.status == "failed" and not job.resumable:
+            return False
+        was_idle = job.status in ("interrupted", "failed")
         job.status = "cancelled"
+        job.resumable = False
+        job.expires_at = None
+        ckpt_dir = job.checkpoint_dir
+        if job.cleanup_input:
+            cleanup_input_path = job.input_path
     _kill_job_processes(job)
+    if was_idle:
+        if ckpt_dir:
+            remove_checkpoint(Path(ckpt_dir))
+        if cleanup_input_path:
+            cleanup_paths([cleanup_input_path])
     return True
 
 
-def start_enhance_job(input_path: str, title: Optional[str] = None, cleanup_input: bool = True) -> str:
+def resume_enhance_job(job_id: str) -> EnhanceJob:
+    """Re-queue an interrupted or failed enhance job from its non-stale checkpoint."""
+    _prune_expired_checkpoints_and_jobs()
+    settings = get_settings()
+    _ensure_pool()
+    with _lock:
+        job = _jobs.get(job_id)
+        if not job:
+            raise KeyError("Job not found")
+        if job.status in ("queued", "processing"):
+            return job
+        if job.status not in ("interrupted", "failed") or not job.resumable or not job.checkpoint_dir:
+            raise ValueError("Job has no active checkpoint to resume")
+
+        ckpt_dir = Path(job.checkpoint_dir)
+        manifest = read_manifest(ckpt_dir)
+        now = time.time()
+        if not manifest or is_manifest_stale(manifest, now=now, ttl_seconds=settings.enhance_checkpoint_ttl_seconds):
+            job.resumable = False
+            job.expires_at = None
+            remove_checkpoint(ckpt_dir)
+            raise ValueError("Checkpoint has expired or is incomplete")
+
+        source_path = str(manifest.get("source_path") or job.input_path or "")
+        if not source_path or not os.path.isfile(source_path) or os.path.getsize(source_path) == 0:
+            job.resumable = False
+            remove_checkpoint(ckpt_dir)
+            raise ValueError("Source video for checkpoint is no longer available")
+
+        update_checkpoint_manifest(
+            ckpt_dir,
+            manifest,
+            ttl_seconds=settings.enhance_checkpoint_ttl_seconds,
+            now=now,
+            status="in_progress",
+            error=None,
+        )
+        job.input_path = source_path
+        job.status = "queued"
+        job.phase = "queued"
+        job.error = None
+        job.expires_at = manifest["expires_at"]
+    _task_queue.put(job.job_id)
+    logger.info(f"[{job.job_id}] Resumed enhance job from checkpoint")
+    return job
+
+
+def start_enhance_job(
+    input_path: str,
+    title: Optional[str] = None,
+    cleanup_input: bool = True,
+    strategy: Optional[str] = None,
+) -> str:
+    normalized_strategy = normalize_strategy(strategy)
     _ensure_pool()
     job_id = new_job_id()
-    job = EnhanceJob(job_id=job_id, input_path=input_path, title=title, cleanup_input=cleanup_input)
+    job = EnhanceJob(
+        job_id=job_id,
+        input_path=input_path,
+        title=title,
+        cleanup_input=cleanup_input,
+        strategy=normalized_strategy,
+    )
     enqueue_registered_job(_jobs, _lock, _task_queue, job)
-    logger.info(f"[{job_id}] Queued enhance job")
+    logger.info(f"[{job_id}] Queued enhance job (strategy={normalized_strategy})")
     return job_id
 
 
@@ -330,8 +612,7 @@ def _real_esrgan_model_args(real_esrgan_bin: str) -> list[str]:
 
 
 def _real_esrgan_python_runner_path() -> str:
-    backend_dir = Path(__file__).resolve().parent.parent.parent
-    return str(backend_dir / "scripts" / "realesrgan_python_runner.py")
+    return spandrel_runner_path()
 
 
 def _lavasr_audio_runner_path() -> str:
@@ -407,6 +688,7 @@ def _run_spandrel_pipe_chunk(
     ffmpeg_exe: str,
 ) -> None:
     backend_dir = str(Path(__file__).resolve().parent.parent.parent)
+    tmp_chunk = f"{enhanced_chunk}.tmp.mp4"
     result = _run_subprocess_result_isolated(
         job_id,
         [
@@ -421,12 +703,56 @@ def _run_spandrel_pipe_chunk(
             "--model", model_path,
             "--batch-size", "4",
             "--ffmpeg", ffmpeg_exe,
-            "--output", enhanced_chunk,
+            "--output", tmp_chunk,
         ],
         cwd=backend_dir,
     )
     if result.returncode != 0:
+        cleanup_paths([tmp_chunk])
         raise _SubprocessError(result.returncode, result.stderr)
+    os.replace(tmp_chunk, enhanced_chunk)
+
+
+def _run_seedvr2_chunk(
+    job_id: str,
+    *,
+    python_executable: str,
+    cli_path: str,
+    model_dir: str,
+    dit_model: str,
+    batch_size: int,
+    vae_tiled: bool,
+    chunk_path: str,
+    enhanced_chunk: str,
+    target_height: int,
+) -> None:
+    tmp_chunk = f"{enhanced_chunk}.tmp.mp4"
+    cmd = [
+        python_executable,
+        cli_path,
+        chunk_path,
+        "--output", tmp_chunk,
+        "--output_format", "mp4",
+        "--video_backend", "ffmpeg",
+        "--model_dir", model_dir,
+        "--dit_model", dit_model,
+        "--resolution", str(target_height),
+        "--batch_size", str(batch_size),
+        "--uniform_batch_size",
+        "--color_correction", "lab",
+    ]
+    if vae_tiled:
+        cmd.extend(["--vae_encode_tiled", "--vae_decode_tiled"])
+
+    result = _run_subprocess_result_isolated(
+        job_id,
+        cmd,
+        cwd=str(Path(cli_path).resolve().parent),
+    )
+    if result.returncode != 0:
+        cleanup_paths([tmp_chunk])
+        raise _SubprocessError(result.returncode, result.stderr)
+    os.replace(tmp_chunk, enhanced_chunk)
 
 
 def _run_real_esrgan_python_backend(
@@ -537,11 +863,16 @@ def _run_real_esrgan(
     raise RuntimeError(_real_esrgan_install_message())
 
 
-def _target_enhance_height(height: int) -> int:
-    if height >= 2160:
+def _target_enhance_height(height: int, strategy: str = "realesrgan") -> int:
+    """Compute output height: SD videos target 720p to avoid 2.25x 1080p diffusion/VAE cost."""
+    if strategy == "seedvr2":
+        target_height = 720 if height <= 720 else min(height, 1080)
+    elif height < 720:
+        target_height = 720
+    elif height >= 2160:
         target_height = height
     else:
-        target_height = min(max(720, height * 2), 2160)
+        target_height = min(height * 2, 2160)
     if target_height % 2 != 0:
         target_height += 1
     return target_height
@@ -550,9 +881,11 @@ def _target_enhance_height(height: int) -> int:
 def _process_chunk(
     *,
     job_id: str,
+    strategy: str,
     chunk_index: int,
     chunk_path: str,
-    tmp_base: str,
+    enhanced_dir_root: str,
+    scratch_root: str,
     ffmpeg_exe: str,
     fps: float,
     width: int,
@@ -562,15 +895,61 @@ def _process_chunk(
     real_esrgan_bin: str | None,
     real_esrgan_python: str | None,
     real_esrgan_model_path: str | None,
+    seedvr2_runner: str = "local",
+    seedvr2_modal_app_name: str = "vidq-seedvr2",
+    seedvr2_modal_function_name: str = "restore_chunk_bytes",
+    seedvr2_modal_gpu: str = "A100-80GB",
+    seedvr2_python: str | None = None,
+    seedvr2_cli_path: str | None = None,
+    seedvr2_model_dir: str | None = None,
+    seedvr2_dit_model: str = "seedvr2_ema_3b_fp16.safetensors",
+    seedvr2_batch_size: int = 5,
+    seedvr2_vae_tiled: bool = True,
 ) -> tuple[int, str]:
     with _global_slot(job_id):
         _raise_if_cancelled(job_id)
 
-        frames_dir = os.path.join(tmp_base, f"frames_{chunk_index:04d}")
-        enhanced_dir = os.path.join(tmp_base, f"enhanced_{chunk_index:04d}")
-        enhanced_chunk = os.path.join(tmp_base, f"enhanced_chunk_{chunk_index:04d}.mp4")
+        frames_dir = os.path.join(scratch_root, f"frames_{chunk_index:04d}")
+        enhanced_dir = os.path.join(scratch_root, f"enhanced_{chunk_index:04d}")
+        enhanced_chunk = os.path.join(enhanced_dir_root, f"enhanced_chunk_{chunk_index:04d}.mp4")
+        tmp_chunk = f"{enhanced_chunk}.tmp.mp4"
 
-        # Winning strategy: stream raw RGB frames directly through Spandrel 2x on
+        if strategy == "seedvr2":
+            if seedvr2_runner == "modal":
+                try:
+                    run_modal_seedvr2_chunk(
+                        chunk_path=chunk_path,
+                        enhanced_chunk=enhanced_chunk,
+                        app_name=seedvr2_modal_app_name,
+                        function_name=seedvr2_modal_function_name,
+                        gpu=seedvr2_modal_gpu,
+                        target_height=target_height,
+                        dit_model=seedvr2_dit_model,
+                        batch_size=seedvr2_batch_size,
+                        vae_tiled=seedvr2_vae_tiled,
+                        is_cancelled=lambda: _jobs[job_id].status == "cancelled",
+                    )
+                except InterruptedError as exc:
+                    raise _CancelledError() from exc
+                return chunk_index, enhanced_chunk
+
+            if not seedvr2_python or not seedvr2_cli_path or not seedvr2_model_dir:
+                raise RuntimeError(_seedvr2_install_message())
+            _run_seedvr2_chunk(
+                job_id,
+                python_executable=seedvr2_python,
+                cli_path=seedvr2_cli_path,
+                model_dir=seedvr2_model_dir,
+                dit_model=seedvr2_dit_model,
+                batch_size=seedvr2_batch_size,
+                vae_tiled=seedvr2_vae_tiled,
+                chunk_path=chunk_path,
+                enhanced_chunk=enhanced_chunk,
+                target_height=target_height,
+            )
+            return chunk_index, enhanced_chunk
+
+        # Winning strategy for fast path: stream raw RGB frames directly through Spandrel 2x on
         # MPS/CUDA/CPU without writing thousands of PNGs to disk.
         tried_python_pipe = False
         if backend in {"auto", "python"} and real_esrgan_python and real_esrgan_model_path:
@@ -600,7 +979,7 @@ def _process_chunk(
                     chunk_index,
                     error,
                 )
-                cleanup_paths([enhanced_chunk])
+                cleanup_paths([enhanced_chunk, tmp_chunk])
 
         try:
             os.makedirs(frames_dir)
@@ -630,12 +1009,14 @@ def _process_chunk(
                 "-crf", "18",
                 "-preset", "slow",
                 "-pix_fmt", "yuv420p",
-                enhanced_chunk,
+                tmp_chunk,
             ])
+            os.replace(tmp_chunk, enhanced_chunk)
 
             return chunk_index, enhanced_chunk
 
         finally:
+            cleanup_paths([tmp_chunk])
             shutil.rmtree(frames_dir, ignore_errors=True)
             shutil.rmtree(enhanced_dir, ignore_errors=True)
 
@@ -676,145 +1057,416 @@ def _prepare_audio_track(
         return False
 
 
+def _modal_seedvr2_available() -> bool:
+    return modal_auth_available()
+
+
+def _seedvr2_install_or_modal_message() -> str:
+    return (
+        "SeedVR2 3B is not configured. Ensure Modal auth (~/.modal.toml) + `modal` SDK are available "
+        "(and run `modal deploy backend/modal_seedvr2_app.py`), or configure local SEEDVR2_* paths."
+    )
+
+
+def _validate_strategy_backends(
+    job_id: str,
+    strategy: str,
+    settings,
+) -> Optional[dict[str, Any]]:
+    """Resolve and validate backend binaries/models for the requested strategy."""
+    backend = settings.real_esrgan_backend
+    real_esrgan_bin = _resolve_real_esrgan_bin(settings.real_esrgan_bin)
+    real_esrgan_python = _resolve_real_esrgan_python(settings.real_esrgan_python)
+    real_esrgan_model_path = _resolve_real_esrgan_model_path(settings.real_esrgan_model_path)
+
+    if strategy == "seedvr2":
+        runner_pref = getattr(settings, "seedvr2_runner", "auto")
+        has_modal = _modal_seedvr2_available()
+        seedvr2_python = _resolve_seedvr2_python(settings.seedvr2_python)
+        seedvr2_cli_path = _resolve_seedvr2_cli_path(settings.seedvr2_cli_path)
+        seedvr2_model_dir = _resolve_seedvr2_model_dir(settings.seedvr2_model_dir)
+        has_local = bool(seedvr2_python and seedvr2_cli_path and seedvr2_model_dir)
+
+        selected_runner: Optional[str] = None
+        if runner_pref == "modal":
+            selected_runner = "modal" if has_modal else None
+        elif runner_pref == "local":
+            selected_runner = "local" if has_local else None
+        else:
+            if has_modal:
+                selected_runner = "modal"
+            elif has_local:
+                selected_runner = "local"
+
+        if selected_runner is None:
+            with _lock:
+                _jobs[job_id].status = "failed"
+                _jobs[job_id].error = _seedvr2_install_or_modal_message()
+            return None
+        return {
+            "backend": backend,
+            "real_esrgan_bin": real_esrgan_bin,
+            "real_esrgan_python": real_esrgan_python,
+            "real_esrgan_model_path": real_esrgan_model_path,
+            "seedvr2_runner": selected_runner,
+            "seedvr2_python": seedvr2_python,
+            "seedvr2_cli_path": seedvr2_cli_path,
+            "seedvr2_model_dir": seedvr2_model_dir,
+        }
+
+    if backend == "ncnn" and not real_esrgan_bin:
+        with _lock:
+            _jobs[job_id].status = "failed"
+            _jobs[job_id].error = _real_esrgan_install_message()
+        return None
+    if backend == "python" and (not real_esrgan_python or not real_esrgan_model_path):
+        with _lock:
+            _jobs[job_id].status = "failed"
+            _jobs[job_id].error = _real_esrgan_install_message()
+        return None
+    if backend == "auto" and not real_esrgan_bin and (not real_esrgan_python or not real_esrgan_model_path):
+        with _lock:
+            _jobs[job_id].status = "failed"
+            _jobs[job_id].error = _real_esrgan_install_message()
+        return None
+
+    return {
+        "backend": backend,
+        "real_esrgan_bin": real_esrgan_bin,
+        "real_esrgan_python": real_esrgan_python,
+        "real_esrgan_model_path": real_esrgan_model_path,
+        "seedvr2_python": None,
+        "seedvr2_cli_path": None,
+        "seedvr2_model_dir": None,
+    }
+
+
+def _unique_checkpoint_key(job_id: str, base_key: str) -> str:
+    """Avoid checkpoint collision if two queued/processing jobs use identical inputs."""
+    with _lock:
+        conflict = any(
+            other.job_id != job_id
+            and other.checkpoint_key == base_key
+            and other.status in ("queued", "processing")
+            for other in _jobs.values()
+        )
+    return f"{base_key}_{job_id[:8]}" if conflict else base_key
+
+
 def _process_job(job_id: str) -> None:
     job = _jobs[job_id]
     settings = get_settings()
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    ttl_seconds = settings.enhance_checkpoint_ttl_seconds
 
-    tmp_base = os.path.join(settings.temp_storage_dir, f"{job_id}_work")
-    chunks_dir = os.path.join(tmp_base, "chunks")
+    orig_input_path = job.input_path
+    strategy = job.strategy
+    chunk_duration = settings.seedvr2_chunk_duration if strategy == "seedvr2" else CHUNK_DURATION
     out_filename = f"enhanced_{job_id}.mp4"
     out_path = os.path.join(settings.temp_storage_dir, out_filename)
+    tmp_out_path = os.path.join(settings.temp_storage_dir, f".{out_filename}.tmp.mp4")
+
+    ckpt_dir: Optional[Path] = None
+    manifest: Optional[dict[str, Any]] = None
+    scratch_root: Optional[str] = None
 
     try:
         # 1. Backend check
-        backend = settings.real_esrgan_backend
-        real_esrgan_bin = _resolve_real_esrgan_bin(settings.real_esrgan_bin)
-        real_esrgan_python = _resolve_real_esrgan_python(settings.real_esrgan_python)
-        real_esrgan_model_path = _resolve_real_esrgan_model_path(settings.real_esrgan_model_path)
-        if backend == "ncnn" and not real_esrgan_bin:
-            with _lock:
-                job.status = "failed"
-                job.error = _real_esrgan_install_message()
-            return
-        if backend == "python" and (not real_esrgan_python or not real_esrgan_model_path):
-            with _lock:
-                job.status = "failed"
-                job.error = _real_esrgan_install_message()
-            return
-        if backend == "auto" and not real_esrgan_bin and (not real_esrgan_python or not real_esrgan_model_path):
-            with _lock:
-                job.status = "failed"
-                job.error = _real_esrgan_install_message()
+        backends = _validate_strategy_backends(job_id, strategy, settings)
+        if backends is None:
             return
 
         # 2. Probe video metadata
         fps, duration, width, height = _probe_video(job.input_path)
-        target_height = _target_enhance_height(height)
+        ckpt_key_height = _target_enhance_height(height, strategy=strategy)
 
-        # 3. Create temp dirs
+        # 3. Prepare or resume durable TTL-bounded checkpoint
+        base_key = job.checkpoint_key or compute_checkpoint_key(
+            job.input_path,
+            strategy=strategy,
+            target_height=ckpt_key_height,
+            restore_audio=settings.enhance_audio_restore,
+            chunk_duration=chunk_duration,
+        )
+        checkpoint_key = _unique_checkpoint_key(job_id, base_key)
+        ckpt_dir, manifest, _ = prepare_checkpoint(
+            temp_storage_dir=settings.temp_storage_dir,
+            checkpoint_key=checkpoint_key,
+            job_id=job_id,
+            input_path=job.input_path,
+            strategy=strategy,
+            title=job.title,
+            cleanup_input=job.cleanup_input,
+            fps=fps,
+            duration=duration,
+            width=width,
+            height=height,
+            target_height=ckpt_key_height,
+            chunk_duration=chunk_duration,
+            ttl_seconds=ttl_seconds,
+        )
+        source_path = str(manifest["source_path"])
+        chunks_dir = str(ckpt_dir / "chunks")
+        enhanced_dir_root = str(ckpt_dir / "enhanced")
+        scratch_root = str(ckpt_dir / "scratch")
         os.makedirs(chunks_dir, exist_ok=True)
+        os.makedirs(enhanced_dir_root, exist_ok=True)
+        os.makedirs(scratch_root, exist_ok=True)
 
-        # 4. Update phase
         with _lock:
+            job.input_path = source_path
+            job.checkpoint_key = checkpoint_key
+            job.checkpoint_dir = str(ckpt_dir)
+            job.resumable = True
+            job.expires_at = manifest["expires_at"]
             job.phase = "splitting"
             job.progress = 1
 
-        # 5. Extract & optionally restore audio (best-effort; no audio → proceed without it)
-        audio_path = os.path.join(tmp_base, "audio.m4a")
-        has_audio = _prepare_audio_track(
-            job_id,
-            input_path=job.input_path,
-            tmp_base=tmp_base,
-            audio_path=audio_path,
-            ffmpeg_exe=ffmpeg_exe,
-            python_executable=real_esrgan_python,
-            restore_audio=settings.enhance_audio_restore,
-        )
+        # Remove raw upload copy once checkpoint owns source_input copy
+        if job.cleanup_input and orig_input_path and orig_input_path != source_path:
+            cleanup_paths([orig_input_path])
 
-        # 6. Split into 60s chunks (video track only)
-        chunk_pattern = os.path.join(chunks_dir, "chunk_%04d.mp4")
-        with _global_slot(job_id):
-            _run_subprocess(job_id, [
-                ffmpeg_exe, "-y", "-i", job.input_path,
-                "-c", "copy", "-map", "0:v",
-                "-f", "segment", "-segment_time", str(CHUNK_DURATION),
-                "-reset_timestamps", "1",
-                chunk_pattern,
-            ])
+        # 4. Audio track (reused if already checkpointed)
+        audio_path = str(ckpt_dir / "audio.m4a")
+        audio_state = manifest.get("audio_state", "pending")
+        if audio_state == "ready" and os.path.isfile(audio_path) and os.path.getsize(audio_path) > 0:
+            has_audio = True
+            logger.info(f"[{job_id}] Reusing checkpointed audio track")
+        elif audio_state == "none":
+            has_audio = False
+        else:
+            has_audio = _prepare_audio_track(
+                job_id,
+                input_path=source_path,
+                tmp_base=scratch_root,
+                audio_path=audio_path,
+                ffmpeg_exe=ffmpeg_exe,
+                python_executable=backends["real_esrgan_python"] or backends["seedvr2_python"],
+                restore_audio=settings.enhance_audio_restore,
+            )
+            update_checkpoint_manifest(
+                ckpt_dir,
+                manifest,
+                ttl_seconds=ttl_seconds,
+                audio_state="ready" if has_audio else "none",
+            )
+            with _lock:
+                job.expires_at = manifest["expires_at"]
 
-        chunk_files = sorted(glob.glob(os.path.join(chunks_dir, "chunk_*.mp4")))
-        if not chunk_files:
-            raise RuntimeError("No chunks created from video split")
+        # 4b. Auto-crop black letterbox/pillarbox borders before splitting/AI inference
+        cropped_video_path = str(ckpt_dir / "source_cropped.mp4")
+        video_for_chunks = source_path
+        crop_state = manifest.get("crop_state", "pending")
+        if crop_state == "done" and os.path.isfile(cropped_video_path) and os.path.getsize(cropped_video_path) > 0:
+            width = int(manifest.get("cropped_width") or width)
+            height = int(manifest.get("cropped_height") or height)
+            video_for_chunks = cropped_video_path
+            logger.info(f"[{job_id}] Reusing checkpointed cropped video ({width}x{height})")
+        elif settings.enhance_auto_crop and crop_state != "none":
+            def _run_crop_probe(cmd: list[str]) -> tuple[int, str]:
+                with _global_slot(job_id):
+                    res = _run_subprocess_result(job_id, cmd)
+                    return res.returncode, res.stderr
+
+            crop_box = detect_letterbox_crop(
+                source_path,
+                width,
+                height,
+                duration=duration,
+                ffmpeg_exe=ffmpeg_exe,
+                run_cmd=_run_crop_probe,
+            )
+            if crop_box is not None:
+                cw, ch, cx, cy = crop_box
+                tmp_cropped = f"{cropped_video_path}.tmp.mp4"
+                logger.info(
+                    f"[{job_id}] Auto-cropping black letterbox borders: "
+                    f"{width}x{height} -> {cw}x{ch} (offset {cx},{cy})"
+                )
+                with _global_slot(job_id):
+                    _run_subprocess(job_id, [
+                        ffmpeg_exe, "-y", "-i", source_path,
+                        "-an",
+                        "-vf", f"crop={cw}:{ch}:{cx}:{cy}",
+                        "-c:v", "libx264",
+                        "-crf", "12",
+                        "-preset", "fast",
+                        "-pix_fmt", "yuv420p",
+                        tmp_cropped,
+                    ])
+                if os.path.isfile(tmp_cropped) and os.path.getsize(tmp_cropped) > 0:
+                    os.replace(tmp_cropped, cropped_video_path)
+                    width, height = cw, ch
+                    video_for_chunks = cropped_video_path
+                    update_checkpoint_manifest(
+                        ckpt_dir,
+                        manifest,
+                        ttl_seconds=ttl_seconds,
+                        crop_state="done",
+                        cropped_width=cw,
+                        cropped_height=ch,
+                        crop_box=[cw, ch, cx, cy],
+                    )
+                else:
+                    cleanup_paths([tmp_cropped])
+                    update_checkpoint_manifest(ckpt_dir, manifest, ttl_seconds=ttl_seconds, crop_state="none")
+            else:
+                update_checkpoint_manifest(ckpt_dir, manifest, ttl_seconds=ttl_seconds, crop_state="none")
+
+        target_height = _target_enhance_height(height, strategy=strategy)
+
+        # 5. Split into chunks (reused if split already completed)
+        existing_chunks = sorted(glob.glob(os.path.join(chunks_dir, "chunk_*.mp4")))
+        recorded_total = int(manifest.get("total_chunks") or 0)
+        if manifest.get("split_done") and recorded_total > 0 and len(existing_chunks) == recorded_total:
+            chunk_files = existing_chunks
+            logger.info(f"[{job_id}] Reusing {len(chunk_files)} checkpointed source chunks")
+        else:
+            for stale_chunk in existing_chunks:
+                cleanup_paths([stale_chunk])
+            chunk_pattern = os.path.join(chunks_dir, "chunk_%04d.mp4")
+            with _global_slot(job_id):
+                _run_subprocess(job_id, [
+                    ffmpeg_exe, "-y", "-i", video_for_chunks,
+                    "-c", "copy", "-map", "0:v",
+                    "-f", "segment", "-segment_time", str(chunk_duration),
+                    "-reset_timestamps", "1",
+                    chunk_pattern,
+                ])
+            chunk_files = sorted(glob.glob(os.path.join(chunks_dir, "chunk_*.mp4")))
+            if not chunk_files:
+                raise RuntimeError("No chunks created from video split")
+            update_checkpoint_manifest(
+                ckpt_dir,
+                manifest,
+                ttl_seconds=ttl_seconds,
+                split_done=True,
+                total_chunks=len(chunk_files),
+            )
+
         total_chunks = len(chunk_files)
 
-        with _lock:
-            job.progress = 5
-
-        # 7. Process chunks in parallel, preserving output order for concat.
+        # 6. Restore already-completed chunks & process only remaining chunks
+        already_done = valid_completed_chunks(ckpt_dir, total_chunks, manifest.get("completed_chunks"))
+        done_set = set(already_done)
         enhanced_chunks: list[str | None] = [None] * total_chunks
-        completed_chunks = 0
-        chunk_workers = min(MAX_CHUNK_WORKERS, total_chunks)
-        logger.info(f"[{job_id}] Enhancing {total_chunks} chunks with {chunk_workers} workers")
+        for idx in already_done:
+            enhanced_chunks[idx] = os.path.join(enhanced_dir_root, f"enhanced_chunk_{idx:04d}.mp4")
+
+        completed_chunks = len(already_done)
+        pending_indices = [idx for idx in range(total_chunks) if idx not in done_set]
+        seedvr2_runner = backends.get("seedvr2_runner") or "local"
+        if strategy == "seedvr2":
+            chunk_workers = (
+                min(settings.seedvr2_modal_max_workers, max(1, len(pending_indices)))
+                if seedvr2_runner == "modal"
+                else 1
+            )
+            seedvr2_batch_size = (
+                settings.seedvr2_modal_batch_size
+                if seedvr2_runner == "modal"
+                else settings.seedvr2_batch_size
+            )
+            seedvr2_vae_tiled = (
+                settings.seedvr2_modal_vae_tiled
+                if seedvr2_runner == "modal"
+                else settings.seedvr2_vae_tiled
+            )
+        else:
+            chunk_workers = min(MAX_CHUNK_WORKERS, max(1, len(pending_indices)))
+            seedvr2_batch_size = settings.seedvr2_batch_size
+            seedvr2_vae_tiled = settings.seedvr2_vae_tiled
 
         with _lock:
             if job.status == "cancelled":
                 raise _CancelledError()
-            job.phase = f"enhancing 0/{total_chunks}"
-            job.progress = 5
+            job.total_chunks = total_chunks
+            job.completed_chunks = completed_chunks
+            job.resumed_chunks = completed_chunks
+            job.expires_at = manifest["expires_at"]
+            job.phase = f"enhancing {completed_chunks}/{total_chunks}"
+            job.progress = 5 + int((completed_chunks / total_chunks) * 85)
 
-        with ThreadPoolExecutor(max_workers=chunk_workers, thread_name_prefix=f"enhance-{job_id[:8]}") as executor:
-            futures = [
-                executor.submit(
-                    _process_chunk,
-                    job_id=job_id,
-                    chunk_index=idx,
-                    chunk_path=chunk_path,
-                    tmp_base=tmp_base,
-                    ffmpeg_exe=ffmpeg_exe,
-                    fps=fps,
-                    width=width,
-                    height=height,
-                    target_height=target_height,
-                    backend=backend,
-                    real_esrgan_bin=real_esrgan_bin,
-                    real_esrgan_python=real_esrgan_python,
-                    real_esrgan_model_path=real_esrgan_model_path,
-                )
-                for idx, chunk_path in enumerate(chunk_files)
-            ]
+        if pending_indices:
+            logger.info(
+                f"[{job_id}] Enhancing {len(pending_indices)}/{total_chunks} remaining chunks "
+                f"(strategy={strategy}, runner={seedvr2_runner}, resumed={completed_chunks}, workers={chunk_workers})"
+            )
+            ckpt_lock = threading.Lock()
+            with ThreadPoolExecutor(max_workers=chunk_workers, thread_name_prefix=f"enhance-{job_id[:8]}") as executor:
+                futures = [
+                    executor.submit(
+                        _process_chunk,
+                        job_id=job_id,
+                        strategy=strategy,
+                        chunk_index=idx,
+                        chunk_path=chunk_files[idx],
+                        enhanced_dir_root=enhanced_dir_root,
+                        scratch_root=scratch_root,
+                        ffmpeg_exe=ffmpeg_exe,
+                        fps=fps,
+                        width=width,
+                        height=height,
+                        target_height=target_height,
+                        backend=backends["backend"],
+                        real_esrgan_bin=backends["real_esrgan_bin"],
+                        real_esrgan_python=backends["real_esrgan_python"],
+                        real_esrgan_model_path=backends["real_esrgan_model_path"],
+                        seedvr2_runner=seedvr2_runner,
+                        seedvr2_modal_app_name=settings.seedvr2_modal_app_name,
+                        seedvr2_modal_function_name=settings.seedvr2_modal_function_name,
+                        seedvr2_modal_gpu=settings.seedvr2_modal_gpu,
+                        seedvr2_python=backends["seedvr2_python"],
+                        seedvr2_cli_path=backends["seedvr2_cli_path"],
+                        seedvr2_model_dir=backends["seedvr2_model_dir"],
+                        seedvr2_dit_model=settings.seedvr2_dit_model,
+                        seedvr2_batch_size=seedvr2_batch_size,
+                        seedvr2_vae_tiled=seedvr2_vae_tiled,
+                    )
+                    for idx in pending_indices
+                ]
 
-            try:
-                for future in as_completed(futures):
-                    idx, enhanced_chunk = future.result()
-                    enhanced_chunks[idx] = enhanced_chunk
-                    completed_chunks += 1
-                    with _lock:
-                        if job.status == "cancelled":
-                            raise _CancelledError()
-                        job.phase = f"enhancing {completed_chunks}/{total_chunks}"
-                        job.progress = 5 + int((completed_chunks / total_chunks) * 85)
-            except _CancelledError:
-                for future in futures:
-                    future.cancel()
-                _kill_job_processes(job)
-                raise
-            except Exception:
-                for future in futures:
-                    future.cancel()
-                _kill_job_processes(job)
-                raise
+                try:
+                    for future in as_completed(futures):
+                        idx, enhanced_chunk = future.result()
+                        enhanced_chunks[idx] = enhanced_chunk
+                        with ckpt_lock:
+                            done_set.add(idx)
+                            completed_chunks = len(done_set)
+                            update_checkpoint_manifest(
+                                ckpt_dir,
+                                manifest,
+                                ttl_seconds=ttl_seconds,
+                                completed_chunks=sorted(done_set),
+                            )
+                        with _lock:
+                            if job.status == "cancelled":
+                                raise _CancelledError()
+                            job.completed_chunks = completed_chunks
+                            job.expires_at = manifest["expires_at"]
+                            job.phase = f"enhancing {completed_chunks}/{total_chunks}"
+                            job.progress = 5 + int((completed_chunks / total_chunks) * 85)
+                except _CancelledError:
+                    for future in futures:
+                        future.cancel()
+                    _kill_job_processes(job)
+                    raise
+                except Exception:
+                    for future in futures:
+                        future.cancel()
+                    _kill_job_processes(job)
+                    raise
 
         if any(chunk is None for chunk in enhanced_chunks):
             raise RuntimeError("One or more chunks did not finish enhancing")
         ordered_enhanced_chunks = [chunk for chunk in enhanced_chunks if chunk is not None]
 
-        # 8. Assemble all chunks + mux audio
+        # 7. Assemble all chunks + mux audio atomically
         with _lock:
             job.phase = "assembling"
             job.progress = 92
 
-        concat_list = os.path.join(tmp_base, "concat_list.txt")
+        concat_list = os.path.join(scratch_root, "concat_list.txt")
         with open(concat_list, "w") as f:
             for c in ordered_enhanced_chunks:
                 f.write(f"file '{c}'\n")
@@ -827,7 +1479,7 @@ def _process_job(job_id: str) -> None:
                     "-i", audio_path,
                     "-map", "0:v", "-map", "1:a",
                     "-c:v", "copy", "-c:a", "copy",
-                    out_path,
+                    tmp_out_path,
                 ])
         else:
             with _global_slot(job_id):
@@ -835,11 +1487,12 @@ def _process_job(job_id: str) -> None:
                     ffmpeg_exe, "-y",
                     "-f", "concat", "-safe", "0", "-i", concat_list,
                     "-c", "copy",
-                    out_path,
+                    tmp_out_path,
                 ])
 
-        if not os.path.exists(out_path) or os.path.getsize(out_path) < 1000:
+        if not os.path.exists(tmp_out_path) or os.path.getsize(tmp_out_path) < 1000:
             raise RuntimeError("Assembly produced empty output")
+        os.replace(tmp_out_path, out_path)
 
         result_url = f"{settings.base_url}/temp_storage/{out_filename}"
         with _lock:
@@ -847,7 +1500,9 @@ def _process_job(job_id: str) -> None:
             job.status = "done"
             job.result_url = result_url
             job.phase = "done"
-        logger.info(f"[{job_id}] Done: {out_filename}")
+            job.resumable = False
+            job.expires_at = None
+        logger.info(f"[{job_id}] Done: {out_filename} (strategy={strategy})")
 
         if job.title:
             try:
@@ -864,18 +1519,48 @@ def _process_job(job_id: str) -> None:
             except Exception as exc:
                 logger.warning(f"Could not save enhanced video to DB: {exc}")
 
+        # Remove completed checkpoint artifacts cleanly
+        remove_checkpoint(ckpt_dir)
+
     except _CancelledError:
         logger.info(f"[{job_id}] Cancelled")
-        cleanup_paths([out_path])
+        cleanup_paths([tmp_out_path, out_path])
+        if ckpt_dir is not None:
+            remove_checkpoint(ckpt_dir)
+        with _lock:
+            job.resumable = False
+            job.expires_at = None
 
     except Exception as e:
         logger.error(f"[{job_id}] Process error: {e}", exc_info=True)
+        cleanup_paths([tmp_out_path])
+        has_valid_ckpt = bool(ckpt_dir is not None and ckpt_dir.is_dir())
+        if ckpt_dir is not None and manifest is not None and has_valid_ckpt:
+            try:
+                update_checkpoint_manifest(
+                    ckpt_dir,
+                    manifest,
+                    ttl_seconds=ttl_seconds,
+                    status="failed",
+                    error=str(e),
+                )
+            except Exception:
+                pass
         with _lock:
             if job.status == "processing":
                 job.status = "failed"
                 job.error = str(e)
+            job.resumable = bool(has_valid_ckpt and job.status == "failed")
+            if manifest and job.resumable:
+                job.expires_at = manifest.get("expires_at")
 
     finally:
-        shutil.rmtree(tmp_base, ignore_errors=True)
+        if scratch_root:
+            shutil.rmtree(scratch_root, ignore_errors=True)
+        # Keep source_input inside checkpoint if failed+resumable; otherwise remove temp uploaded input.
         if getattr(job, "cleanup_input", True):
-            cleanup_paths([job.input_path])
+            paths_to_clean = [orig_input_path] if orig_input_path else []
+            if ckpt_dir is not None and (not ckpt_dir.exists() or job.status in ("done", "cancelled")):
+                if job.input_path:
+                    paths_to_clean.append(job.input_path)
+            cleanup_paths(list(dict.fromkeys(paths_to_clean)))

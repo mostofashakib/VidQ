@@ -83,8 +83,43 @@ class Settings:
         self.real_esrgan_backend: str = os.getenv("REAL_ESRGAN_BACKEND", "auto").lower().strip()
         self.real_esrgan_python: str = os.getenv("REAL_ESRGAN_PYTHON", "").strip()
         self.real_esrgan_model_path: str = os.getenv("REAL_ESRGAN_MODEL_PATH", "").strip()
+        # SeedVR2 diffusion restoration option ("seedvr2" strategy, default)
+        self.enhance_default_strategy: str = _get_choice_env(
+            "ENHANCE_DEFAULT_STRATEGY", ("seedvr2", "realesrgan"), default="seedvr2"
+        )
+        self.seedvr2_runner: str = _get_choice_env(
+            "SEEDVR2_RUNNER", ("auto", "modal", "local"), default="auto"
+        )
+        self.seedvr2_modal_app_name: str = os.getenv("SEEDVR2_MODAL_APP_NAME", "vidq-seedvr2").strip()
+        self.seedvr2_modal_function_name: str = os.getenv(
+            "SEEDVR2_MODAL_FUNCTION_NAME", "restore_chunk_bytes"
+        ).strip()
+        self.seedvr2_modal_gpu: str = os.getenv("SEEDVR2_MODAL_GPU", "A100-80GB").strip()
+        self.seedvr2_modal_batch_size: int = max(
+            1, int(os.getenv("SEEDVR2_MODAL_BATCH_SIZE", "17") or "17")
+        )
+        self.seedvr2_modal_vae_tiled: bool = _get_bool_env("SEEDVR2_MODAL_VAE_TILED", default=False)
+        self.seedvr2_modal_max_workers: int = max(
+            1, int(os.getenv("SEEDVR2_MODAL_MAX_WORKERS", "4") or "4")
+        )
+        self.seedvr2_python: str = os.getenv("SEEDVR2_PYTHON", "").strip()
+        self.seedvr2_cli_path: str = os.getenv("SEEDVR2_CLI_PATH", "").strip()
+        self.seedvr2_model_dir: str = os.getenv("SEEDVR2_MODEL_DIR", "").strip()
+        self.seedvr2_dit_model: str = os.getenv("SEEDVR2_DIT_MODEL", "seedvr2_ema_3b_fp16.safetensors").strip()
+        self.seedvr2_batch_size: int = max(1, int(os.getenv("SEEDVR2_BATCH_SIZE", "5") or "5"))
+        self.seedvr2_chunk_duration: int = max(2, int(os.getenv("SEEDVR2_CHUNK_DURATION", "10") or "10"))
+        self.seedvr2_vae_tiled: bool = _get_bool_env("SEEDVR2_VAE_TILED", default=True)
+        # Checkpointing & stale artifact TTL (default: 24 hours)
+        self.enhance_checkpoint_ttl_seconds: int = max(
+            60, int(os.getenv("ENHANCE_CHECKPOINT_TTL_SECONDS", "86400") or "86400")
+        )
+        self.temp_storage_ttl_seconds: int = max(
+            60, int(os.getenv("TEMP_STORAGE_TTL_SECONDS", "86400") or "86400")
+        )
         # Local speech denoising + 48 kHz bandwidth extension (LavaSR v2)
         self.enhance_audio_restore: bool = _get_bool_env("ENHANCE_AUDIO_RESTORE", default=True)
+        # Auto-crop black letterbox/pillarbox borders before AI restoration
+        self.enhance_auto_crop: bool = _get_bool_env("ENHANCE_AUTO_CROP", default=True)
 
         # Base URL for generating self-referencing URLs (e.g. temp_storage links)
         self.base_url: str = os.getenv("BASE_URL", "http://localhost:8000")

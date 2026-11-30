@@ -193,8 +193,8 @@ install_real_esrgan_macos() {
 install_python_realesrgan() {
     local venv_dir="${BACKEND_DIR}/.realesrgan-venv"
     local model_dir="${BACKEND_DIR}/models/realesrgan"
-    local model_path="${model_dir}/2xNomosUni_compact_multijpg_ldl.safetensors"
-    local model_url="https://huggingface.co/Phips/2xNomosUni_compact_multijpg_ldl/resolve/main/2xNomosUni_compact_multijpg_ldl.safetensors"
+    local model_path="${model_dir}/RealESRGAN_x2plus.pth"
+    local model_url="https://huggingface.co/nateraw/real-esrgan/resolve/main/RealESRGAN_x2plus.pth"
     local python_bin="${venv_dir}/bin/python"
 
     ensure_command curl "Install curl, then rerun ./setup.sh."
@@ -237,7 +237,7 @@ PY
 
     mkdir -p "$model_dir"
     if [ ! -f "$model_path" ]; then
-        log "Downloading 2xNomosUni_compact_multijpg_ldl restoration weights"
+        log "Downloading RealESRGAN_x2plus restoration weights"
         curl -L --fail "$model_url" -o "$model_path"
     fi
 
@@ -248,6 +248,63 @@ PY
 
     echo "Installed Python Enhance backend: ${python_bin}"
     echo "Installed model weights: ${model_path}"
+}
+
+install_seedvr2() {
+    local venv_dir="${BACKEND_DIR}/.seedvr2-venv"
+    local repo_dir="${BACKEND_DIR}/vendor/seedvr2"
+    local model_dir="${BACKEND_DIR}/models/seedvr2"
+    local python_bin="${venv_dir}/bin/python"
+    local cli_path="${repo_dir}/inference_cli.py"
+    local dit_file="${model_dir}/seedvr2_ema_3b_fp16.safetensors"
+    local vae_file="${model_dir}/ema_vae_fp16.safetensors"
+
+    ensure_command git "Install git, then rerun ./setup.sh."
+
+    if [ ! -f "$cli_path" ]; then
+        log "Cloning SeedVR2 runner repository"
+        mkdir -p "$(dirname "$repo_dir")"
+        git clone --depth 1 https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler.git "$repo_dir"
+    fi
+
+    if [ ! -x "$python_bin" ]; then
+        log "Creating SeedVR2 venv"
+        if command -v uv >/dev/null 2>&1; then
+            uv python install 3.11
+            uv venv --python 3.11 "$venv_dir"
+        else
+            python3 -m venv "$venv_dir"
+        fi
+    fi
+
+    if ! "$python_bin" - <<'PY' >/dev/null 2>&1
+import torch, diffusers, peft, safetensors, omegaconf, rotary_embedding_torch, cv2
+PY
+    then
+        log "Installing SeedVR2 dependencies"
+        if command -v uv >/dev/null 2>&1; then
+            uv pip install --python "$python_bin" -r "${repo_dir}/requirements.txt" huggingface-hub
+        else
+            "$python_bin" -m pip install -r "${repo_dir}/requirements.txt" huggingface-hub
+        fi
+    fi
+
+    mkdir -p "$model_dir"
+    if [ ! -f "$dit_file" ] || [ ! -f "$vae_file" ]; then
+        log "Downloading SeedVR2 3B FP16 weights"
+        "$python_bin" - <<PY
+from huggingface_hub import hf_hub_download
+for fn in ["seedvr2_ema_3b_fp16.safetensors", "ema_vae_fp16.safetensors"]:
+    hf_hub_download(repo_id="numz/SeedVR2_comfyUI", filename=fn, local_dir=r"${model_dir}")
+PY
+    fi
+
+    update_env_value "SEEDVR2_PYTHON" "$python_bin"
+    update_env_value "SEEDVR2_CLI_PATH" "$cli_path"
+    update_env_value "SEEDVR2_MODEL_DIR" "$model_dir"
+
+    echo "Installed SeedVR2 backend: ${python_bin}"
+    echo "Installed SeedVR2 CLI: ${cli_path}"
 }
 
 log "Checking required runtimes"
@@ -345,6 +402,16 @@ if [ "${SKIP_PYTHON_REALESRGAN:-0}" = "1" ]; then
     echo "Skipped Python Real-ESRGAN backend because SKIP_PYTHON_REALESRGAN=1"
 else
     install_python_realesrgan
+fi
+
+if [ "${SKIP_SEEDVR2:-0}" = "1" ]; then
+    echo "Skipped SeedVR2 backend because SKIP_SEEDVR2=1"
+elif [ "${FORCE_LOCAL_SEEDVR2:-0}" != "1" ] && { [ -f "${HOME}/.modal.toml" ] || [ -n "${MODAL_TOKEN_ID:-}" ]; }; then
+    echo "Detected Modal credentials — configuring SeedVR2 on-demand GPU runner (set FORCE_LOCAL_SEEDVR2=1 for local fallback weights)"
+    update_env_value "ENHANCE_DEFAULT_STRATEGY" "seedvr2"
+    update_env_value "SEEDVR2_RUNNER" "auto"
+else
+    install_seedvr2
 fi
 
 log "Setup complete"

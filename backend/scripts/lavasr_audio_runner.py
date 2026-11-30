@@ -31,7 +31,13 @@ def _crossfade_append(chunks: list[np.ndarray], fade_samples: int) -> np.ndarray
     return out
 
 
-def restore_audio(input_wav: str, output_wav: str, input_sr: int = 16000) -> None:
+def restore_audio(
+    input_wav: str,
+    output_wav: str,
+    input_sr: int = 16000,
+    *,
+    denoise: bool = False,
+) -> None:
     model = LavaEnhance2("YatharthS/LavaSR", device="cpu")
     wav, sr = model.load_audio(input_wav, input_sr=input_sr)
     wav_1d = wav.reshape(-1)
@@ -42,7 +48,7 @@ def restore_audio(input_wav: str, output_wav: str, input_sr: int = 16000) -> Non
 
     if wav_1d.numel() <= chunk_len:
         with torch.inference_mode():
-            restored = model.enhance(wav_1d.unsqueeze(0), enhance=True, denoise=True, batch=False)
+            restored = model.enhance(wav_1d.unsqueeze(0), enhance=True, denoise=denoise, batch=False)
         out_np = restored.detach().cpu().numpy().astype(np.float32)
     else:
         restored_chunks: list[np.ndarray] = []
@@ -52,7 +58,7 @@ def restore_audio(input_wav: str, output_wav: str, input_sr: int = 16000) -> Non
             end = min(pos + chunk_len, total)
             seg = wav_1d[pos:end].unsqueeze(0)
             with torch.inference_mode():
-                out_seg = model.enhance(seg, enhance=True, denoise=True, batch=False)
+                out_seg = model.enhance(seg, enhance=True, denoise=denoise, batch=False)
             restored_chunks.append(out_seg.detach().cpu().numpy().astype(np.float32))
             if end == total:
                 break
@@ -67,8 +73,9 @@ def main() -> None:
     parser.add_argument("--input", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--input-sr", type=int, default=16000)
+    parser.add_argument("--denoise", action="store_true", help="Enable aggressive LavaSR speech denoiser (disabled by default to preserve clarity and loudness)")
     args = parser.parse_args()
-    restore_audio(args.input, args.output, input_sr=args.input_sr)
+    restore_audio(args.input, args.output, input_sr=args.input_sr, denoise=args.denoise)
 
 
 if __name__ == "__main__":

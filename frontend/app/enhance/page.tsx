@@ -5,9 +5,18 @@ import { useRouter } from "next/navigation";
 import { useAuth } from "../auth-context";
 import { useJobs, type EnhanceJobItem } from "../jobs-context";
 import { createLocalId, triggerFileDownload, useJobPolling } from "../job-utils";
-import { startEnhanceJob, getEnhanceJob, cancelEnhanceJob, type EnhanceJobData } from "../api";
+import {
+  startEnhanceJob,
+  getEnhanceJob,
+  listEnhanceJobs,
+  resumeEnhanceJob,
+  cancelEnhanceJob,
+  type EnhanceJobData,
+  type EnhanceStrategy,
+} from "../api";
+import { enhancePhaseMessage, enhanceStrategyLabel, mergeServerEnhanceJobs } from "@/components/home/video-helpers";
 import { Button } from "@/components/ui/button";
-import { Loader2, X, Check, Download, Sparkles, Clock, Ban, Trash2 } from "lucide-react";
+import { Loader2, X, Check, Download, Sparkles, Clock, Ban, Trash2, RotateCw, Zap } from "lucide-react";
 import Navbar from "@/components/Navbar";
 import ResultVideoPlayer from "@/components/ResultVideoPlayer";
 
@@ -17,22 +26,7 @@ function statusMessage(item: EnhanceJobItem): string {
       ? `Uploading… ${item.uploadProgress}%`
       : "Waiting for server…";
   }
-  const { data } = item;
-  if (data.status === "queued") return "Queued…";
-  if (data.status === "processing") {
-    const phase = data.phase;
-    if (phase === "splitting") return "Splitting video…";
-    if (phase === "assembling") return "Assembling final video…";
-    if (phase.startsWith("enhancing")) {
-      const chunk = phase.split(" ")[1] ?? "1/1";
-      const [n, total] = chunk.split("/");
-      return `Enhancing chunk ${n} of ${total} — ${data.progress}%`;
-    }
-    return `Processing… ${data.progress}%`;
-  }
-  if (data.status === "done") return "Done!";
-  if (data.status === "failed") return data.error || "Enhancement failed";
-  return "Processing…";
+  return enhancePhaseMessage(item.data);
 }
 
 export default function EnhancePage() {
@@ -40,6 +34,7 @@ export default function EnhancePage() {
   const router = useRouter();
 
   const [file, setFile] = useState<File | null>(null);
+  const [strategy, setStrategy] = useState<EnhanceStrategy>("seedvr2");
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -63,6 +58,20 @@ export default function EnhancePage() {
     intervalMs: 3000,
   });
 
+  useEffect(() => {
+    if (!token) return;
+    let active = true;
+    listEnhanceJobs(token)
+      .then((serverJobs) => {
+        if (!active) return;
+        setJobs((prev) => mergeServerEnhanceJobs(prev, serverJobs));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [setJobs, token]);
+
   function handleFile(f: File) {
     if (!f.type.startsWith("video/")) {
       setError("Please select a video file.");
@@ -83,12 +92,14 @@ export default function EnhancePage() {
     if (!token || !file) return;
     setError("");
     const capturedFile = file;
+    const chosenStrategy = strategy;
     const localId = createLocalId();
     const initialData: EnhanceJobData = {
       job_id: "",
       status: "queued",
       phase: "queued",
       progress: 0,
+      strategy: chosenStrategy,
     };
 
     setJobs((prev) => [
@@ -102,12 +113,26 @@ export default function EnhancePage() {
         token,
         capturedFile,
         (pct) => updateJob(localId, { uploadProgress: pct }),
+        chosenStrategy,
       );
       updateJob(localId, { jobId: data.job_id, data, uploadProgress: 100 });
       startPolling(localId, data.job_id);
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : "Enhancement failed";
       updateJob(localId, { data: { ...initialData, status: "failed", error: msg } });
+    }
+  }
+
+  async function handleResume(item: EnhanceJobItem) {
+    if (!token || !item.jobId) return;
+    setError("");
+    try {
+      const data = await resumeEnhanceJob(token, item.jobId);
+      updateJob(item.localId, { data });
+      startPolling(item.localId, item.jobId);
+    } catch (e: unknown) {
+      const msg = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setError(msg || (e instanceof Error ? e.message : "Could not resume checkpoint."));
     }
   }
 
@@ -181,6 +206,43 @@ export default function EnhancePage() {
               </>
             )}
           </div>
+          {/* Strategy Selector */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-4">
+            <button
+              type="button"
+              onClick={() => setStrategy("seedvr2")}
+              className={`text-left p-3.5 rounded-2xl border transition-all cursor-pointer ${
+                strategy === "seedvr2"
+                  ? "border-amber-400 bg-amber-500/15 shadow-sm shadow-amber-500/15"
+                  : "border-white/10 bg-white/5 hover:border-white/20"
+              }`}
+            >
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Sparkles className="w-4 h-4 text-amber-400" />
+                Best (Default) · SeedVR2 3B
+              </div>
+              <p className="text-xs text-gray-400 mt-1">
+                Diffusion restoration on Modal GPU + LavaSR audio. Checkpointed per chunk.
+              </p>
+            </button>
+            <button
+              type="button"
+              onClick={() => setStrategy("realesrgan")}
+              className={`text-left p-3.5 rounded-2xl border transition-all cursor-pointer ${
+                strategy === "realesrgan"
+                  ? "border-indigo-400 bg-indigo-500/15 shadow-sm shadow-indigo-500/15"
+                  : "border-white/10 bg-white/5 hover:border-white/20"
+              }`}
+            >
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Zap className="w-4 h-4 text-indigo-400" />
+                Fast · RealESRGAN x2+
+              </div>
+              <p className="text-xs text-gray-400 mt-1">
+                Crisp local 2× restoration + LavaSR audio. Quick turnaround.
+              </p>
+            </button>
+          </div>
           {error && <p className="text-red-400 text-sm mt-3">{error}</p>}
           <div className="flex gap-3 mt-4">
             {file && (
@@ -198,7 +260,7 @@ export default function EnhancePage() {
               className="flex-1 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl"
             >
               <Sparkles className="w-4 h-4 mr-2" />
-              Enhance Video
+              Enhance Video ({enhanceStrategyLabel(strategy)})
             </Button>
           </div>
         </div>
@@ -210,8 +272,10 @@ export default function EnhancePage() {
               const visualStatus = item.jobId === "" ? "uploading" : item.data.status;
               const isDone = visualStatus === "done";
               const isFailed = visualStatus === "failed";
+              const isInterrupted = visualStatus === "interrupted";
               const isQueued = visualStatus === "queued";
-              const isActive = !isDone && !isFailed && visualStatus !== "cancelled";
+              const canResume = Boolean(item.data.resumable && (isInterrupted || isFailed) && item.jobId);
+              const isActive = !isDone && !isFailed && !isInterrupted && visualStatus !== "cancelled";
 
               return (
                 <div
@@ -221,6 +285,8 @@ export default function EnhancePage() {
                       ? "border-green-500/25"
                       : isFailed
                       ? "border-red-500/25"
+                      : isInterrupted
+                      ? "border-amber-500/35 bg-amber-500/5"
                       : "border-indigo-500/20"
                   }`}
                 >
@@ -232,6 +298,10 @@ export default function EnhancePage() {
                     ) : isFailed ? (
                       <div className="w-8 h-8 rounded-full bg-red-500/15 flex items-center justify-center">
                         <X className="w-4 h-4 text-red-400" />
+                      </div>
+                    ) : isInterrupted ? (
+                      <div className="w-8 h-8 rounded-full bg-amber-500/15 flex items-center justify-center">
+                        <Clock className="w-4 h-4 text-amber-400" />
                       </div>
                     ) : isQueued ? (
                       <div className="w-8 h-8 rounded-full bg-yellow-500/15 flex items-center justify-center">
@@ -245,13 +315,20 @@ export default function EnhancePage() {
                   </div>
 
                   <div className="flex-1 min-w-0">
-                    <p className="text-sm font-medium text-white truncate">{item.filename}</p>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-white/10 text-gray-200 border border-white/10 shrink-0">
+                        {enhanceStrategyLabel(item.data.strategy)}
+                      </span>
+                      <p className="text-sm font-medium text-white truncate">{item.filename}</p>
+                    </div>
                     <p
                       className={`text-xs mt-0.5 ${
                         isDone
                           ? "text-green-400"
                           : isFailed
                           ? "text-red-400"
+                          : isInterrupted
+                          ? "text-amber-300"
                           : isQueued
                           ? "text-yellow-400"
                           : "text-indigo-400"
@@ -259,7 +336,7 @@ export default function EnhancePage() {
                     >
                       {statusMessage(item)}
                     </p>
-                    {isActive && (
+                    {(isActive || isInterrupted) && (
                       <div className="mt-2 h-1 bg-white/5 rounded-full overflow-hidden">
                         {item.jobId === "" ? (
                           <div
@@ -268,7 +345,7 @@ export default function EnhancePage() {
                           />
                         ) : item.data.progress > 0 ? (
                           <div
-                            className="h-full bg-indigo-500 rounded-full transition-all duration-500"
+                            className={`h-full rounded-full transition-all duration-500 ${isInterrupted ? "bg-amber-400" : "bg-indigo-500"}`}
                             style={{ width: `${item.data.progress}%` }}
                           />
                         ) : isQueued ? (
@@ -284,6 +361,16 @@ export default function EnhancePage() {
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
+                    {canResume && (
+                      <button
+                        title="Resume from checkpoint"
+                        onClick={() => void handleResume(item)}
+                        className="h-8 px-2.5 flex items-center gap-1 rounded-full bg-amber-500/15 text-amber-300 hover:bg-amber-500 hover:text-black border border-amber-500/30 text-xs font-medium transition-all cursor-pointer"
+                      >
+                        <RotateCw className="w-3.5 h-3.5" />
+                        Resume
+                      </button>
+                    )}
                     {isDone && (
                       <button
                         title="Download"
@@ -302,17 +389,18 @@ export default function EnhancePage() {
                         <Trash2 className="w-4 h-4" />
                       </button>
                     )}
-                    {isActive && (
+                    {(isActive || isInterrupted) && (
                       <button
                         title="Cancel"
                         onClick={() => handleCancel(item.localId)}
-                        className="text-gray-500 hover:text-red-400 transition-colors"
+                        className="text-gray-500 hover:text-red-400 transition-colors cursor-pointer"
                       >
                         <Ban className="w-4 h-4" />
                       </button>
                     )}
                     {isFailed && (
                       <button
+                        title="Dismiss"
                         onClick={() => handleDelete(item.localId)}
                         className="text-gray-500 hover:text-white transition-colors"
                       >

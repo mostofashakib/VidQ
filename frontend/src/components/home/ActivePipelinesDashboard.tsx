@@ -1,10 +1,10 @@
 "use client";
 
-import { Check, X, Loader2, Download, Captions, Sparkles } from "lucide-react";
+import { Check, X, Loader2, Download, Captions, Sparkles, Clock, RotateCw } from "lucide-react";
 import type { DownloadJob, EnhanceJobItem, TranslateJobItem } from "@/app/jobs-context";
 import { triggerFileDownload } from "@/app/job-utils";
 import { RecordingTimer, RecordingProgress } from "./RecordingProgress";
-import { translatePhaseMessage, enhancePhaseMessage } from "./video-helpers";
+import { translatePhaseMessage, enhancePhaseMessage, enhanceStrategyLabel } from "./video-helpers";
 
 interface ActivePipelinesDashboardProps {
   downloads: DownloadJob[];
@@ -13,6 +13,7 @@ interface ActivePipelinesDashboardProps {
   onCancelDownload: (job: DownloadJob) => void;
   onCancelTranslate: (localId: string) => void;
   onCancelEnhance: (localId: string) => void;
+  onResumeEnhance?: (localId: string) => void;
   onDismissTranslate: (localId: string) => void;
   onDismissEnhance: (localId: string) => void;
 }
@@ -24,13 +25,16 @@ export function ActivePipelinesDashboard({
   onCancelDownload,
   onCancelTranslate,
   onCancelEnhance,
+  onResumeEnhance,
   onDismissTranslate,
   onDismissEnhance,
 }: ActivePipelinesDashboardProps) {
   const activeCount =
     downloads.filter((d) => d.status !== "done" && d.status !== "failed" && d.status !== "cancelled").length +
     translateJobs.filter((tj) => tj.data.status !== "done" && tj.data.status !== "failed").length +
-    enhanceJobs.filter((ej) => ej.data.status !== "done" && ej.data.status !== "failed").length;
+    enhanceJobs.filter(
+      (ej) => ej.data.status !== "done" && ej.data.status !== "failed" && ej.data.status !== "interrupted" && ej.data.status !== "cancelled"
+    ).length;
 
   if (downloads.length === 0 && translateJobs.length === 0 && enhanceJobs.length === 0) {
     return null;
@@ -246,25 +250,36 @@ export function ActivePipelinesDashboard({
         ))}
 
         {/* Enhancement items */}
-        {enhanceJobs.map((ej) => (
+        {enhanceJobs.map((ej) => {
+          const isDone = ej.data.status === "done";
+          const isFailed = ej.data.status === "failed";
+          const isInterrupted = ej.data.status === "interrupted";
+          const canResume = Boolean(onResumeEnhance && ej.data.resumable && (isInterrupted || isFailed) && ej.jobId);
+          return (
           <div
             key={ej.localId}
             className={`glass-panel px-5 py-4 rounded-2xl border flex items-center gap-4 transition-all ${
-              ej.data.status === "done"
+              isDone
                 ? "border-green-500/25"
-                : ej.data.status === "failed"
+                : isFailed
                 ? "border-red-500/40 bg-red-500/5"
+                : isInterrupted
+                ? "border-amber-500/40 bg-amber-500/5"
                 : "border-indigo-500/30 bg-indigo-500/5"
             }`}
           >
             <div className="shrink-0">
-              {ej.data.status === "done" ? (
+              {isDone ? (
                 <div className="w-8 h-8 rounded-full bg-green-500/15 flex items-center justify-center">
                   <Check className="w-4 h-4 text-green-400" />
                 </div>
-              ) : ej.data.status === "failed" ? (
+              ) : isFailed ? (
                 <div className="w-8 h-8 rounded-full bg-red-500/15 flex items-center justify-center">
                   <X className="w-4 h-4 text-red-400" />
+                </div>
+              ) : isInterrupted ? (
+                <div className="w-8 h-8 rounded-full bg-amber-500/15 flex items-center justify-center">
+                  <Clock className="w-4 h-4 text-amber-400" />
                 </div>
               ) : (
                 <div className="w-8 h-8 rounded-full bg-indigo-500/15 flex items-center justify-center">
@@ -275,33 +290,46 @@ export function ActivePipelinesDashboard({
 
             <div className="flex-1 min-w-0">
               <div className="flex items-center gap-2">
-                <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 flex items-center gap-1">
-                  <Sparkles className="w-3 h-3" /> Upscale
+                <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 flex items-center gap-1 shrink-0">
+                  <Sparkles className="w-3 h-3" /> {enhanceStrategyLabel(ej.data.strategy)}
                 </span>
                 <p className="text-sm font-medium text-white truncate">{ej.filename}</p>
               </div>
               <p
                 className={`text-xs mt-1 ${
-                  ej.data.status === "done"
+                  isDone
                     ? "text-green-400"
-                    : ej.data.status === "failed"
+                    : isFailed
                     ? "text-red-400"
+                    : isInterrupted
+                    ? "text-amber-300"
                     : "text-indigo-300"
                 }`}
               >
                 {enhancePhaseMessage(ej.data)}
               </p>
-              {ej.data.status !== "done" && ej.data.status !== "failed" && (
+              {!isDone && !isFailed && (
                 <div className="w-full h-1 rounded-full overflow-hidden mt-2 bg-white/5">
                   <div
-                    className="h-full bg-indigo-500 rounded-full transition-all duration-500"
+                    className={`h-full rounded-full transition-all duration-500 ${isInterrupted ? "bg-amber-400" : "bg-indigo-500"}`}
                     style={{ width: `${Math.max(8, ej.data.progress || 0)}%` }}
                   />
                 </div>
               )}
             </div>
 
-            {ej.data.status === "done" && ej.data.result_url && (
+            {canResume && (
+              <button
+                title="Resume from checkpoint"
+                onClick={() => onResumeEnhance!(ej.localId)}
+                className="shrink-0 px-2.5 py-1.5 rounded-xl bg-amber-500/15 text-amber-300 hover:bg-amber-500 hover:text-black transition-all border border-amber-500/30 text-xs font-medium flex items-center gap-1 cursor-pointer"
+              >
+                <RotateCw className="w-3.5 h-3.5" />
+                Resume
+              </button>
+            )}
+
+            {isDone && ej.data.result_url && (
               <button
                 title="Download Upscaled Video"
                 onClick={() =>
@@ -316,7 +344,7 @@ export function ActivePipelinesDashboard({
               </button>
             )}
 
-            {ej.data.status !== "done" && ej.data.status !== "failed" && (
+            {!isDone && !isFailed && (
               <button
                 title="Cancel"
                 onClick={() => onCancelEnhance(ej.localId)}
@@ -326,7 +354,7 @@ export function ActivePipelinesDashboard({
               </button>
             )}
 
-            {(ej.data.status === "done" || ej.data.status === "failed") && (
+            {(isDone || isFailed) && (
               <button
                 title="Dismiss"
                 onClick={() => onDismissEnhance(ej.localId)}
@@ -336,7 +364,8 @@ export function ActivePipelinesDashboard({
               </button>
             )}
           </div>
-        ))}
+          );
+        })}
       </div>
     </div>
   );

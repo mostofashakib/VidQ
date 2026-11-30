@@ -27,7 +27,9 @@ storage_state.json
 # Python virtualenvs & cache
 backend/.venv/
 backend/.realesrgan-venv/
+backend/.seedvr2-venv/
 backend/models/
+backend/vendor/
 .uv-cache/
 **/__pycache__/
 *.pyc

@@ -866,3 +866,376 @@ def test_enhance_falls_back_to_ncnn_when_spandrel_pipe_fails(client):
 
     assert result["status"] == "done", f"Expected ncnn fallback completion, got: {result}"
     assert ncnn_calls
+
+
+def test_enhance_rejects_invalid_strategy(client):
+    r = client.post(
+        "/enhance-video",
+        files=[("file", ("video.mp4", io.BytesIO(_fake_mp4()), "video/mp4"))],
+        data={"strategy": "unknown-model"},
+        headers=AUTH,
+    )
+    assert r.status_code == 422
+
+
+def test_enhance_seedvr2_strategy_runs_cli_and_cleans_checkpoint(client, tmp_path):
+    """strategy=seedvr2 invokes SeedVR2 CLI cleanly and clears completed checkpoint artifacts."""
+    from app.services.checkpoint_store import checkpoints_root
+
+    seedvr2_calls: list[list[str]] = []
+    model_dir = tmp_path / "seedvr2_models"
+    model_dir.mkdir()
+    cli_path = tmp_path / "inference_cli.py"
+    cli_path.write_text("# mock cli\n")
+
+    class SeedVR2Popen:
+        def __init__(self, cmd, stdout=None, stderr=None, **kwargs):
+            self.stdout = iter([])
+            self.stderr = iter([])
+            self.returncode = 0
+            cmd_list = list(cmd)
+
+            if str(cmd_list[0]) == "/tmp/seedvr2-python":
+                seedvr2_calls.append(cmd_list)
+                out_path = cmd_list[cmd_list.index("--output") + 1]
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                with open(out_path, "wb") as f:
+                    f.write(b"seedvr2-chunk" * 200)
+                return
+
+            if "-segment_time" in cmd_list:
+                chunk_dir = os.path.dirname(cmd_list[-1])
+                os.makedirs(chunk_dir, exist_ok=True)
+                with open(os.path.join(chunk_dir, "chunk_0000.mp4"), "wb") as f:
+                    f.write(b"src-chunk" * 200)
+                return
+
+            out = cmd_list[-1]
+            if not out.startswith("-") and "%" not in out and not out.endswith(".txt"):
+                parent = os.path.dirname(out)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(out, "wb") as f:
+                    f.write(b"fake-data" * 200)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def wait(self):
+            return self.returncode
+
+        def kill(self):
+            pass
+
+    imageio_ffmpeg.get_ffmpeg_exe()
+    with patch("app.services.enhance_worker._resolve_seedvr2_python", return_value="/tmp/seedvr2-python"):
+        with patch("app.services.enhance_worker._resolve_seedvr2_cli_path", return_value=str(cli_path)):
+            with patch("app.services.enhance_worker._resolve_seedvr2_model_dir", return_value=str(model_dir)):
+                with patch("app.services.enhance_worker._probe_video", return_value=(24.0, 4.0, 1276, 720)):
+                    with patch("app.services.enhance_worker.subprocess.Popen", SeedVR2Popen):
+                        r = client.post(
+                            "/enhance-video",
+                            files=[("file", ("old_cam.mp4", io.BytesIO(_fake_mp4()), "video/mp4"))],
+                            data={"strategy": "seedvr2"},
+                            headers=AUTH,
+                        )
+                        assert r.status_code == 200
+                        assert r.json()["strategy"] == "seedvr2"
+                        result = _wait_for_enhance_job(client, r.json()["job_id"])
+
+    assert result["status"] == "done", f"SeedVR2 failed: {result}"
+    assert result["strategy"] == "seedvr2"
+    assert result["resumable"] is False
+    assert len(seedvr2_calls) == 1
+    assert "--resolution" in seedvr2_calls[0]
+    assert seedvr2_calls[0][seedvr2_calls[0].index("--resolution") + 1] == "720"
+    from app.services.enhance_worker import get_job
+    finished_job = get_job(r.json()["job_id"])
+    assert finished_job is not None and finished_job.checkpoint_dir is not None
+    assert not os.path.exists(finished_job.checkpoint_dir)
+
+
+def test_enhance_checkpoint_saves_progress_and_resumes_remaining_chunks(client, tmp_path):
+    """A mid-job failure retains completed chunks and resumes only unfinished chunks."""
+    processed_chunks: list[str] = []
+    audio_extract_calls: list[list[str]] = []
+    should_fail_chunk_1 = {"value": True}
+
+    class PartialFailPopen:
+        def __init__(self, cmd, stdout=None, stderr=None, **kwargs):
+            self.stdout = iter([])
+            self.stderr = iter([])
+            self.returncode = 0
+            cmd_list = list(cmd)
+
+            if str(cmd_list[0]) == "/tmp/realesrgan-python" and "--pipe" in cmd_list:
+                inp = cmd_list[cmd_list.index("--input") + 1]
+                out_path = cmd_list[cmd_list.index("--output") + 1]
+                chunk_name = os.path.basename(inp)
+                processed_chunks.append(chunk_name)
+                if chunk_name == "chunk_0001.mp4" and should_fail_chunk_1["value"]:
+                    self.returncode = 1
+                    self.stderr = iter(["simulated transient GPU failure\n"])
+                    return
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                with open(out_path, "wb") as f:
+                    f.write(b"enhanced-chunk" * 200)
+                return
+
+            if "-segment_time" in cmd_list:
+                chunk_dir = os.path.dirname(cmd_list[-1])
+                os.makedirs(chunk_dir, exist_ok=True)
+                for idx in range(2):
+                    with open(os.path.join(chunk_dir, f"chunk_{idx:04d}.mp4"), "wb") as f:
+                        f.write(f"src-chunk-{idx}".encode() * 200)
+                return
+
+            if "pcm_s16le" in cmd_list or "aac" in cmd_list and "-vn" in cmd_list:
+                audio_extract_calls.append(cmd_list)
+
+            out = cmd_list[-1]
+            if not out.startswith("-") and "%" not in out and not out.endswith(".txt"):
+                parent = os.path.dirname(out)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(out, "wb") as f:
+                    f.write(b"fake-data" * 200)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def wait(self):
+            return self.returncode
+
+        def kill(self):
+            pass
+
+    imageio_ffmpeg.get_ffmpeg_exe()
+    with patch("app.services.enhance_worker.MAX_CHUNK_WORKERS", 1):
+        with patch("app.services.enhance_worker._resolve_real_esrgan_bin", return_value=None):
+            with patch("app.services.enhance_worker._resolve_real_esrgan_python", return_value="/tmp/realesrgan-python"):
+                with patch("app.services.enhance_worker._resolve_real_esrgan_model_path", return_value="/tmp/RealESRGAN_x2plus.pth"):
+                    with patch("app.services.enhance_worker._probe_video", return_value=(24.0, 90.0, 640, 360)):
+                        with patch("app.services.enhance_worker.subprocess.Popen", PartialFailPopen):
+                            r = client.post(
+                                "/enhance-video",
+                                files=[("file", ("long_video.mp4", io.BytesIO(_fake_mp4()), "video/mp4"))],
+                                headers=AUTH,
+                            )
+                            assert r.status_code == 200
+                            job_id = r.json()["job_id"]
+                            first_run = _wait_for_enhance_job(client, job_id)
+
+                            assert first_run["status"] == "failed"
+                            assert first_run["resumable"] is True
+                            assert first_run["completed_chunks"] == 1
+                            assert first_run["total_chunks"] == 2
+                            assert processed_chunks == ["chunk_0000.mp4", "chunk_0001.mp4"]
+
+                            listed = client.get("/enhance-jobs", headers=AUTH)
+                            assert listed.status_code == 200
+                            assert any(j["job_id"] == job_id and j["resumable"] for j in listed.json())
+
+                            # Now allow chunk 1 to succeed and resume
+                            should_fail_chunk_1["value"] = False
+                            audio_calls_before_resume = len(audio_extract_calls)
+                            resumed = client.post(f"/enhance-jobs/{job_id}/resume", headers=AUTH)
+                            assert resumed.status_code == 200
+                            second_run = _wait_for_enhance_job(client, job_id)
+
+    assert second_run["status"] == "done", f"Resume failed: {second_run}"
+    assert second_run["resumed_chunks"] == 1
+    # Chunk 0 and audio extraction must NOT be re-run after resume!
+    assert processed_chunks == ["chunk_0000.mp4", "chunk_0001.mp4", "chunk_0001.mp4"]
+    assert len(audio_extract_calls) == audio_calls_before_resume
+
+
+def test_enhance_startup_reconciliation_loads_non_stale_and_purges_expired(tmp_path):
+    """reconcile_checkpoints_on_startup prunes expired checkpoints and exposes valid ones as interrupted."""
+    from app.services.checkpoint_store import prepare_checkpoint, update_checkpoint_manifest
+    from app.services.enhance_worker import _jobs, _lock, get_job, reconcile_checkpoints_on_startup
+
+    settings = get_settings()
+    storage = settings.temp_storage_dir
+    now = time.time()
+    ttl = settings.enhance_checkpoint_ttl_seconds
+
+    valid_src = tmp_path / "valid_src.mp4"
+    valid_src.write_bytes(b"valid-video" * 100)
+    stale_src = tmp_path / "stale_src.mp4"
+    stale_src.write_bytes(b"stale-video" * 100)
+
+    ckpt_dir, manifest, _ = prepare_checkpoint(
+        temp_storage_dir=storage,
+        checkpoint_key="1234567890abcdef",
+        job_id="reconciled-valid-job",
+        input_path=str(valid_src),
+        strategy="seedvr2",
+        title="Valid Resume",
+        cleanup_input=False,
+        fps=24.0,
+        duration=10.0,
+        width=640,
+        height=480,
+        target_height=960,
+        chunk_duration=5,
+        ttl_seconds=ttl,
+        now=now - 30,
+    )
+    (ckpt_dir / "enhanced" / "enhanced_chunk_0000.mp4").write_bytes(b"chunk0")
+    update_checkpoint_manifest(
+        ckpt_dir,
+        manifest,
+        ttl_seconds=ttl,
+        now=now - 10,
+        split_done=True,
+        total_chunks=2,
+        completed_chunks=[0],
+    )
+
+    prepare_checkpoint(
+        temp_storage_dir=storage,
+        checkpoint_key="fedcba0987654321",
+        job_id="reconciled-stale-job",
+        input_path=str(stale_src),
+        strategy="realesrgan",
+        title="Expired Job",
+        cleanup_input=False,
+        fps=24.0,
+        duration=10.0,
+        width=640,
+        height=480,
+        target_height=960,
+        chunk_duration=60,
+        ttl_seconds=ttl,
+        now=now - ttl - 100,
+    )
+
+    with _lock:
+        _jobs.pop("reconciled-valid-job", None)
+        _jobs.pop("reconciled-stale-job", None)
+
+    report = reconcile_checkpoints_on_startup(now=now)
+    assert "fedcba0987654321" in report.removed_checkpoints
+    assert get_job("reconciled-stale-job") is None
+    restored = get_job("reconciled-valid-job")
+    assert restored is not None
+    assert restored.status == "interrupted"
+    assert restored.resumable is True
+    assert restored.strategy == "seedvr2"
+    assert restored.completed_chunks == 1
+    assert restored.total_chunks == 2
+
+    # Clean up test entry cleanly
+    with _lock:
+        _jobs.pop("reconciled-valid-job", None)
+    shutil.rmtree(ckpt_dir, ignore_errors=True)
+
+
+def test_target_enhance_height_targets_720p_on_sd_videos():
+    from app.services.enhance_worker import _target_enhance_height
+
+    # SD videos (<720p) target 720p for both strategies (avoiding 2.25x 1080p cost)
+    assert _target_enhance_height(360, "realesrgan") == 720
+    assert _target_enhance_height(480, "realesrgan") == 720
+    assert _target_enhance_height(542, "realesrgan") == 720
+    assert _target_enhance_height(480, "seedvr2") == 720
+    assert _target_enhance_height(542, "seedvr2") == 720
+    assert _target_enhance_height(720, "seedvr2") == 720
+    assert _target_enhance_height(1080, "seedvr2") == 1080
+    assert _target_enhance_height(720, "realesrgan") == 1440
+
+
+def test_enhance_auto_crops_letterbox_before_seedvr2(client, tmp_path):
+    """Detected black letterbox borders are cropped before splitting and SeedVR2 targets 720p."""
+    crop_cmds: list[list[str]] = []
+    seedvr2_calls: list[list[str]] = []
+    model_dir = tmp_path / "seedvr2_models"
+    model_dir.mkdir()
+    cli_path = tmp_path / "inference_cli.py"
+    cli_path.write_text("# mock cli\n")
+
+    class CropAndSeedVR2Popen:
+        def __init__(self, cmd, stdout=None, stderr=None, **kwargs):
+            self.stdout = iter([])
+            self.stderr = iter([])
+            self.returncode = 0
+            cmd_list = list(cmd)
+
+            if "cropdetect=limit=24:round=2:reset=0" in cmd_list:
+                self.stderr = iter([
+                    "[Parsed_cropdetect_0 @ 0x1] x1:157 x2:1119 y1:87 y2:629 w:962 h:542 x:158 y:88 crop=962:542:158:88\n"
+                ])
+                return
+
+            if "-vf" in cmd_list and cmd_list[cmd_list.index("-vf") + 1].startswith("crop="):
+                crop_cmds.append(cmd_list)
+                out_path = cmd_list[-1]
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                with open(out_path, "wb") as f:
+                    f.write(b"cropped-video" * 200)
+                return
+
+            if str(cmd_list[0]) == "/tmp/seedvr2-python":
+                seedvr2_calls.append(cmd_list)
+                out_path = cmd_list[cmd_list.index("--output") + 1]
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                with open(out_path, "wb") as f:
+                    f.write(b"seedvr2-cropped-chunk" * 200)
+                return
+
+            if "-segment_time" in cmd_list:
+                # Verify segment receives the cropped video rather than uncropped original
+                assert cmd_list[cmd_list.index("-i") + 1].endswith("source_cropped.mp4")
+                chunk_dir = os.path.dirname(cmd_list[-1])
+                os.makedirs(chunk_dir, exist_ok=True)
+                with open(os.path.join(chunk_dir, "chunk_0000.mp4"), "wb") as f:
+                    f.write(b"src-cropped-chunk" * 200)
+                return
+
+            out = cmd_list[-1]
+            if not out.startswith("-") and "%" not in out and not out.endswith(".txt"):
+                parent = os.path.dirname(out)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(out, "wb") as f:
+                    f.write(b"fake-data" * 200)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def wait(self):
+            return self.returncode
+
+        def kill(self):
+            pass
+
+    imageio_ffmpeg.get_ffmpeg_exe()
+    with patch("app.services.enhance_worker._resolve_seedvr2_python", return_value="/tmp/seedvr2-python"):
+        with patch("app.services.enhance_worker._resolve_seedvr2_cli_path", return_value=str(cli_path)):
+            with patch("app.services.enhance_worker._resolve_seedvr2_model_dir", return_value=str(model_dir)):
+                with patch("app.services.enhance_worker._probe_video", return_value=(24.0, 4.0, 1276, 720)):
+                    with patch("app.services.enhance_worker.subprocess.Popen", CropAndSeedVR2Popen):
+                        r = client.post(
+                            "/enhance-video",
+                            files=[("file", ("letterboxed.mp4", io.BytesIO(_fake_mp4()), "video/mp4"))],
+                            data={"strategy": "seedvr2"},
+                            headers=AUTH,
+                        )
+                        assert r.status_code == 200
+                        result = _wait_for_enhance_job(client, r.json()["job_id"])
+
+    assert result["status"] == "done", f"Auto-crop + SeedVR2 failed: {result}"
+    assert len(crop_cmds) == 1
+    assert crop_cmds[0][crop_cmds[0].index("-vf") + 1] == "crop=962:542:158:88"
+    assert len(seedvr2_calls) == 1
+    assert seedvr2_calls[0][seedvr2_calls[0].index("--resolution") + 1] == "720"

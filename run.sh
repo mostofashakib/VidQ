@@ -25,9 +25,8 @@ fi
 
 cd "$ROOT_DIR"
 
-echo "Clearing temp_storage..."
+echo "Ensuring temp_storage exists (stale checkpoints & temp videos are pruned on backend startup by TTL)..."
 mkdir -p backend/temp_storage
-rm -rf backend/temp_storage/*
 
 kill_port 8000
 kill_port 3000

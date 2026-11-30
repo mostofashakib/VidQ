@@ -1,3 +1,6 @@
+from contextlib import asynccontextmanager
+import os
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -11,12 +14,19 @@ from app.routers.trim import router as trim_router
 from app.routers.enhance import router as enhance_router
 from app.routers.search import router as search_router
 from app.config import get_settings
+from app.services.enhance_worker import reconcile_checkpoints_on_startup
 
 configure_logging()
 
-app = FastAPI()
 
-import os
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    reconcile_checkpoints_on_startup()
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
+
 settings = get_settings()
 os.makedirs(settings.temp_storage_dir, exist_ok=True)
 

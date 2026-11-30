@@ -358,11 +358,20 @@ export async function cancelTrimJob(token: string, jobId: string): Promise<void>
 
 // ── Enhance ────────────────────────────────────────────────────────────────
 
+export type EnhanceStrategy = "realesrgan" | "seedvr2";
+
 export interface EnhanceJobData {
   job_id: string;
   status: string;
   phase: string;
   progress: number;
+  strategy?: EnhanceStrategy;
+  resumed_chunks?: number;
+  completed_chunks?: number;
+  total_chunks?: number;
+  resumable?: boolean;
+  expires_at?: number;
+  filename?: string;
   result_url?: string;
   error?: string;
 }
@@ -371,9 +380,11 @@ export async function startEnhanceJob(
   token: string,
   file: File,
   onUploadProgress?: (percent: number) => void,
+  strategy: EnhanceStrategy = "seedvr2",
 ): Promise<EnhanceJobData> {
   const form = new FormData();
   form.append("file", file);
+  form.append("strategy", strategy);
   const res = await axios.post(`${API_URL}/enhance-video`, form, {
     headers: { Authorization: `Bearer ${token}` },
     onUploadProgress: (e) => {
@@ -385,8 +396,22 @@ export async function startEnhanceJob(
   return res.data;
 }
 
+export async function listEnhanceJobs(token: string): Promise<EnhanceJobData[]> {
+  const res = await axios.get(`${API_URL}/enhance-jobs`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return res.data;
+}
+
 export async function getEnhanceJob(token: string, jobId: string): Promise<EnhanceJobData> {
   const res = await axios.get(`${API_URL}/enhance-jobs/${jobId}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return res.data;
+}
+
+export async function resumeEnhanceJob(token: string, jobId: string): Promise<EnhanceJobData> {
+  const res = await axios.post(`${API_URL}/enhance-jobs/${jobId}/resume`, {}, {
     headers: { Authorization: `Bearer ${token}` },
   });
   return res.data;
@@ -401,8 +426,9 @@ export async function cancelEnhanceJob(token: string, jobId: string): Promise<vo
 export async function startEnhanceForVideo(
   token: string,
   videoId: number,
+  strategy: EnhanceStrategy = "seedvr2",
 ): Promise<EnhanceJobData> {
-  const res = await axios.post(`${API_URL}/videos/${videoId}/enhance`, {}, {
+  const res = await axios.post(`${API_URL}/videos/${videoId}/enhance`, { strategy }, {
     headers: { Authorization: `Bearer ${token}` },
   });
   return res.data;

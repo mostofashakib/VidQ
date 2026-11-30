@@ -47,19 +47,70 @@ export function translatePhaseMessage(data: TranslateJobData): string {
   }
 }
 
+export function enhanceStrategyLabel(strategy?: string): string {
+  return strategy === "seedvr2" ? "SeedVR2 3B" : "RealESRGAN x2+";
+}
+
+export function mergeServerEnhanceJobs(
+  prev: EnhanceJobItem[],
+  serverJobs: EnhanceJobData[],
+): EnhanceJobItem[] {
+  const byId = new Map(serverJobs.map((j) => [j.job_id, j]));
+  const next = prev
+    .map((item) => {
+      if (!item.jobId) return item;
+      const match = byId.get(item.jobId);
+      if (!match) {
+        return item.data.status === "done" ? item : null;
+      }
+      return { ...item, data: match };
+    })
+    .filter((item): item is EnhanceJobItem => item !== null);
+  const existingIds = new Set(next.map((item) => item.jobId));
+  for (const sj of serverJobs) {
+    if (
+      !existingIds.has(sj.job_id) &&
+      (sj.status === "interrupted" ||
+        sj.status === "queued" ||
+        sj.status === "processing" ||
+        sj.resumable)
+    ) {
+      next.unshift({
+        localId: `server-${sj.job_id}`,
+        filename: sj.filename || `enhance_${sj.job_id.slice(0, 8)}.mp4`,
+        uploadProgress: 100,
+        jobId: sj.job_id,
+        data: sj,
+      });
+    }
+  }
+  return next;
+}
+
 export function enhancePhaseMessage(data: EnhanceJobData): string {
   if (data.status === "queued") return "Queued for upscale…";
   if (data.status === "done") return "Upscaled video ready!";
-  if (data.status === "failed") return data.error || "Upscale failed";
+  if (data.status === "interrupted") {
+    const done = data.completed_chunks ?? 0;
+    const total = data.total_chunks ?? 0;
+    return total > 0
+      ? `Paused at checkpoint (${done}/${total} chunks) — ready to resume`
+      : "Paused at checkpoint — ready to resume";
+  }
+  if (data.status === "failed") {
+    const err = data.error || "Upscale failed";
+    return data.resumable ? `${err} (checkpoint saved)` : err;
+  }
+  const resumedNote = data.resumed_chunks && data.resumed_chunks > 0 ? ` (resumed ${data.resumed_chunks})` : "";
   switch (data.phase) {
     case "splitting": return "Splitting video into chunks…";
     case "assembling": return "Assembling final video…";
     default:
       if (data.phase.startsWith("enhancing")) {
         const chunk = data.phase.split(" ")[1] ?? "1/1";
-        return `Upscaling chunk ${chunk} — ${data.progress}%`;
+        return `Upscaling chunk ${chunk} — ${data.progress}%${resumedNote}`;
       }
-      return `Upscaling video… ${data.progress}%`;
+      return `Upscaling video… ${data.progress}%${resumedNote}`;
   }
 }
 
@@ -116,7 +167,9 @@ export function detectVideoBadges(
       (j) =>
         (j.filename.includes(titleMatch) || j.filename.includes(`video_${video.id}`)) &&
         j.data.status !== "done" &&
-        j.data.status !== "failed"
+        j.data.status !== "failed" &&
+        j.data.status !== "interrupted" &&
+        j.data.status !== "cancelled"
     );
 
   const isTranslating =

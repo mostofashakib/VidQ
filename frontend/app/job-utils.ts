@@ -4,7 +4,7 @@ import { useCallback, useEffect, type Dispatch, type MutableRefObject, type SetS
 import type { QueuedJob } from "./api";
 import type { DownloadJob } from "./jobs-context";
 
-const TERMINAL_STATUSES = ["done", "failed", "cancelled"];
+const TERMINAL_STATUSES = ["done", "failed", "cancelled", "interrupted"];
 
 export function createLocalId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2)}`;

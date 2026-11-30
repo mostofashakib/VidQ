@@ -15,10 +15,14 @@ import {
   cancelJob,
   downloadVideo,
   startEnhanceForVideo,
+  getEnhanceJob,
+  listEnhanceJobs,
+  resumeEnhanceJob,
   startTranslateForVideo,
   cancelEnhanceJob,
   cancelTranslateJob,
   getQueueStatus,
+  type EnhanceStrategy,
 } from "./api";
 import { Button } from "@/components/ui/button";
 import Navbar from "@/components/Navbar";
@@ -29,6 +33,7 @@ import {
   QUEUE_TERMINAL_STATUSES,
   queueResultVideo,
   phaseMessage,
+  mergeServerEnhanceJobs,
 } from "@/components/home/video-helpers";
 import { AddVideoForm } from "@/components/home/AddVideoForm";
 import { ActivePipelinesDashboard } from "@/components/home/ActivePipelinesDashboard";
@@ -98,11 +103,16 @@ export default function HomePage() {
       const intervalId = setInterval(async () => {
         if (!token) return;
         try {
-          const data = await getQueueStatus(token, jobId);
+          const data = await getEnhanceJob(token, jobId);
           setEnhanceJobs((prev) =>
             prev.map((job) => (job.localId === localId ? { ...job, data } : job))
           );
-          if (data.status === "done" || data.status === "failed" || data.status === "cancelled") {
+          if (
+            data.status === "done" ||
+            data.status === "failed" ||
+            data.status === "cancelled" ||
+            data.status === "interrupted"
+          ) {
             const iv = enhancePollRefs.current.get(localId);
             if (iv) clearInterval(iv);
             enhancePollRefs.current.delete(localId);
@@ -262,11 +272,11 @@ export default function HomePage() {
   );
 
   const handleStartUpscale = useCallback(
-    async (targetVideo: Video) => {
+    async (targetVideo: Video, strategy: EnhanceStrategy = "seedvr2") => {
       if (!token) return;
       setActionPendingId(targetVideo.id);
       try {
-        const res = await startEnhanceForVideo(token, targetVideo.id);
+        const res = await startEnhanceForVideo(token, targetVideo.id, strategy);
         const localId = `enhance-${Date.now()}-${Math.random().toString(36).slice(2)}`;
         const filename = targetVideo.title || `video_${targetVideo.id}.mp4`;
         setEnhanceJobs((prev) => [
@@ -281,6 +291,7 @@ export default function HomePage() {
               status: "queued",
               phase: "splitting",
               progress: 0,
+              strategy,
             },
           },
         ]);
@@ -293,6 +304,25 @@ export default function HomePage() {
       }
     },
     [token, setEnhanceJobs, startEnhancePolling]
+  );
+
+  const handleResumeEnhance = useCallback(
+    async (localId: string) => {
+      if (!token) return;
+      const target = enhanceJobs.find((j) => j.localId === localId);
+      if (!target?.jobId) return;
+      try {
+        const data = await resumeEnhanceJob(token, target.jobId);
+        setEnhanceJobs((prev) =>
+          prev.map((j) => (j.localId === localId ? { ...j, data } : j))
+        );
+        startEnhancePolling(localId, target.jobId);
+      } catch (e: unknown) {
+        const msg = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+        setError(msg || (e instanceof Error ? e.message : "Failed to resume upscale"));
+      }
+    },
+    [enhanceJobs, setEnhanceJobs, startEnhancePolling, token]
   );
 
   useEffect(() => {
@@ -464,6 +494,11 @@ export default function HomePage() {
     setVideos([]);
     setHasMore(true);
     fetchMoreVideos(true);
+    listEnhanceJobs(token)
+      .then((serverJobs) => {
+        setEnhanceJobs((prev) => mergeServerEnhanceJobs(prev, serverJobs));
+      })
+      .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
 
@@ -652,6 +687,7 @@ export default function HomePage() {
           }}
           onCancelTranslate={(localId) => cancelLocalTranslateJob(localId, cancelTranslateJob)}
           onCancelEnhance={(localId) => cancelLocalEnhanceJob(localId, cancelEnhanceJob)}
+          onResumeEnhance={(localId) => void handleResumeEnhance(localId)}
           onDismissTranslate={(localId) => removeTranslateJob(localId)}
           onDismissEnhance={(localId) => removeEnhanceJob(localId)}
         />
