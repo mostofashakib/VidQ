@@ -228,6 +228,45 @@ async def test_direct_download_hands_browser_cookies_to_ffmpeg(monkeypatch):
     assert ffmpeg_cmd.index("-cookies") < ffmpeg_cmd.index("-i")
 
 
+@pytest.mark.asyncio
+async def test_direct_download_remuxes_unwrapped_segments_for_disguised_hls(monkeypatch):
+    commands = []
+    segment_urls = ["https://img.example/s1.image", "https://img.example/s2.image"]
+
+    async def fake_find(client, manifest_url):
+        assert manifest_url == "https://cdn.example/hls/master.m3u8"
+        assert client.headers["Referer"] == "https://example.com/p"
+        assert client.headers["User-Agent"] == "UA"
+        return segment_urls
+
+    async def fake_download(client, urls, out_path, progress_callback=None):
+        assert urls == segment_urls
+        with open(out_path, "wb") as f:
+            f.write(b"\x47" * 188)
+
+    async def fake_exec(*cmd, **kwargs):
+        commands.append(list(cmd))
+        raise RuntimeError("stop after capturing the command")
+
+    monkeypatch.setattr(media, "find_disguised_segments", fake_find)
+    monkeypatch.setattr(media, "download_segments", fake_download)
+    monkeypatch.setattr(media.asyncio, "create_subprocess_exec", fake_exec)
+
+    result = await _download_video_direct(
+        "https://cdn.example/hls/master.m3u8", "https://example.com/p", "UA",
+    )
+
+    assert result is None
+    remux_cmd = commands[0]
+    ts_path = remux_cmd[remux_cmd.index("-i") + 1]
+    assert remux_cmd[remux_cmd.index("-f") + 1] == "mpegts"
+    assert ts_path.endswith(".ts")
+    assert not os.path.exists(ts_path)
+    # The manifest itself is never handed to ffmpeg or yt-dlp.
+    assert not any("https://cdn.example/hls/master.m3u8" in c for c in commands[0])
+    assert len(commands) == 1
+
+
 def test_download_budget_grows_with_video_length_for_paced_cdns():
     # A playable stream arrives at least in real time, so a paced CDN needs
     # up to the video's duration on top of the base budget.
