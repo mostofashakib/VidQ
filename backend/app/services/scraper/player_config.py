@@ -20,6 +20,8 @@ lengths against the page.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import logging
 import re
 from dataclasses import dataclass
@@ -37,8 +39,14 @@ logger = logging.getLogger("VideoScraper")
 
 _MEDIA_SUFFIXES = (".m3u8", ".mp4", ".mpd", ".webm")
 _QUOTED_RE = re.compile(r"""["']([^"'\s<>]+)["']""")
+_IFRAME_URL_RE = re.compile(r"""["']iframe_url["']\s*:\s*["']([^"'\s]+)["']""")
+_CFG_KEYS_RE = re.compile(r"""\bkeys\s*:\s*\[([^\]]+)\]""")
+_CFG_RTYPE_RE = re.compile(r"""\brtype\s*:\s*['"]([A-Za-z0-9_-]+)['"]""")
+_CFG_BASE_RE = re.compile(r"""\bbase\s*:\s*['"]([^'"]+)['"]""")
+_TOKEN_ITEM_RE = re.compile(r"""['"]([A-Za-z0-9_-]+)['"]""")
 _PACKED_MARKER = "p,a,c,k,e,"
 _MAX_FRAMES = 3
+_MAX_GATEWAY_HOPS = 2
 _API_RESOURCE_TYPES = frozenset({"fetch", "xhr"})
 _API_CONTENT_TYPES = ("application/json", "text/plain", "text/json")
 _MAX_REDIRECTS = 5
@@ -108,13 +116,75 @@ def api_media_urls(resource_type: str, content_type: str, body: str, url: str) -
     return _media_urls_in_text(body, url) if is_api_answer(resource_type, content_type) else []
 
 
+def _decode_base64_url(raw: str, base_url: str) -> str | None:
+    """Decode a base64-encoded facade URL and return a safe HTTP(S) target, or None."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    padded = cleaned + "=" * (-len(cleaned) % 4)
+    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            decoded = decoder(padded).decode("utf-8").strip()
+            break
+        except (binascii.Error, ValueError, UnicodeDecodeError):
+            decoded = ""
+    if not decoded or any(ch.isspace() for ch in decoded):
+        return None
+    resolved = urljoin(base_url, decoded)
+    parsed = urlparse(resolved)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or _is_ad_video_url(resolved):
+        return None
+    return resolved
+
+
+def _encoded_iframe_targets(html: str, page_url: str) -> list[str]:
+    """Decode base64-encoded `iframe_url` mirror targets embedded in inline scripts."""
+    targets: dict[str, None] = {}
+    for body in _scripts(html):
+        for raw in _IFRAME_URL_RE.findall(body):
+            resolved = _decode_base64_url(raw, page_url)
+            if resolved:
+                targets.setdefault(resolved)
+    return list(targets)
+
+
+def _extract_gateway_redirect(html: str, page_url: str) -> str | None:
+    """
+    Resolve a reversed `data-*` token gateway (`window.cfg = {base, rtype, keys}`).
+
+    Gateways assemble the target query parameter by concatenating selected `data-*`
+    attributes from a stream container element and reversing the combined string.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    for script in soup.find_all("script", src=False):
+        body = script.string or script.get_text() or ""
+        keys_match = _CFG_KEYS_RE.search(body)
+        rtype_match = _CFG_RTYPE_RE.search(body)
+        if not keys_match or not rtype_match:
+            continue
+        keys = _TOKEN_ITEM_RE.findall(keys_match.group(1))
+        if not keys:
+            continue
+        rtype = rtype_match.group(1)
+        base_match = _CFG_BASE_RE.search(body)
+        base = urljoin(page_url, base_match.group(1)) if base_match else page_url.split("?", 1)[0]
+        for tag in soup.find_all(True):
+            parts = [tag.get(k) for k in keys]
+            if all(isinstance(p, str) and p for p in parts):
+                token = "".join(parts)[::-1]
+                return urljoin(base, f"?{rtype}r={token}")
+    return None
+
+
 def player_frames(html: str, page_url: str) -> list[str]:
-    """Absolute iframe sources that could hold a player, in page order."""
+    """Absolute iframe sources and encoded facade targets that could hold a player."""
     frames: dict[str, None] = {}
     for iframe in BeautifulSoup(html, "html.parser").find_all("iframe"):
         src = urljoin(page_url, (iframe.get("src") or iframe.get("data-src") or "").strip())
         if src.startswith("http") and not _is_ad_video_url(src):
             frames.setdefault(src)
+    for target in _encoded_iframe_targets(html, page_url):
+        frames.setdefault(target)
     return list(frames)
 
 
@@ -142,6 +212,32 @@ async def _get_html(client: httpx.AsyncClient, url: str, headers: dict[str, str]
     return str(response.url), response.text
 
 
+async def _fetch_resolved_frame(
+    client: httpx.AsyncClient,
+    frame_url: str,
+    referer_url: str,
+    user_agent: str,
+) -> tuple[str, str] | None:
+    """Fetch a player frame, unwrapping intermediate click-gateway hops safely."""
+    current_url = frame_url
+    referer = browser_referer(referer_url, current_url)
+    seen: set[str] = set()
+    for _ in range(_MAX_GATEWAY_HOPS + 1):
+        if current_url in seen:
+            return None
+        seen.add(current_url)
+        fetched = await _get_html(client, current_url, {"User-Agent": user_agent, "Referer": referer})
+        if not fetched:
+            return None
+        final_url, html = fetched
+        next_url = _extract_gateway_redirect(html, final_url)
+        if not next_url:
+            return final_url, html
+        referer = final_url
+        current_url = next_url
+    return None
+
+
 async def find_player_streams(
     page_url: str,
     user_agent: str,
@@ -159,8 +255,7 @@ async def find_player_streams(
         streams = [PlayerStream(url=u, player_page=final_url) for u in player_sources(html, final_url)]
         if not streams:
             for frame_url in player_frames(html, final_url)[:_MAX_FRAMES]:
-                headers = {"User-Agent": user_agent, "Referer": browser_referer(final_url, frame_url)}
-                frame = await _get_html(client, frame_url, headers)
+                frame = await _fetch_resolved_frame(client, frame_url, final_url, user_agent)
                 if frame:
                     frame_final, frame_html = frame
                     streams += [PlayerStream(url=u, player_page=frame_final)

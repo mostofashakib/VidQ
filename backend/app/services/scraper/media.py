@@ -18,7 +18,7 @@ logger = logging.getLogger("VideoScraper")
 _settings = get_settings()
 
 _AD_DOMAINS = frozenset([
-    'tsyndicate.com', 'svacdn.tsyndicate.com',
+    'tsyndicate.com', 'svacdn.tsyndicate.com', 'saawsedge.com', 'sacdnssedge.com', 'strpst.com', 'whitetrafsa.com',
     'doubleclick.net', 'googlesyndication.com',
     'adnxs.com', 'advertising.com', 'adsrvr.org',
     'adcolony.com', 'inmobi.com', 'rubiconproject.com',
@@ -28,6 +28,10 @@ _AD_DOMAINS = frozenset([
 ])
 # Matches ad-size dimension patterns in URL paths: 440x250, 320x240, 160x90, etc.
 _AD_SIZE_RE = re.compile(r'\b\d{2,3}x\d{2,3}\b')
+_AD_FRAME_RE = re.compile(
+    r'(?:^|[/.])(?:creative|ad|ads|adserver|banner|popunder|exo|exoclick|trafficjunky|juicyads)\b|/widgets?/|/sa-ext-vid/|campaignId=',
+    re.I,
+)
 
 
 def _is_ad_video_url(url: str) -> bool:
@@ -41,6 +45,47 @@ def _is_ad_video_url(url: str) -> bool:
             return True
     except Exception:
         pass
+    return False
+
+
+def is_ad_frame_url(url: str) -> bool:
+    """Return True when an iframe URL matches an ad/widget/banner host or path."""
+    if not url:
+        return False
+    return _is_ad_video_url(url) or bool(_AD_FRAME_RE.search(url))
+
+
+_NON_VIDEO_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg")
+
+
+def is_ad_video_entry(
+    frame_url: str,
+    src: str,
+    muted: bool = False,
+    area: int = 0,
+    width: int = 0,
+    height: int = 0,
+    container: str = "",
+) -> bool:
+    """Identify ad, banner, widget, poster-image, or preview <video> entries."""
+    if (src and _is_ad_video_url(src)) or is_ad_frame_url(frame_url):
+        return True
+    if src:
+        path = urlparse(src).path.lower()
+        if (
+            path.endswith(_NON_VIDEO_SUFFIXES)
+            or "/preview" in path
+            or "preview." in path
+            or "teaser" in path
+            or "/sa-ext-vid/" in path
+        ):
+            return True
+    if container:
+        low_c = container.lower()
+        if any(w in low_c for w in ("thumb", "related", "preview", "teaser", "promo", "banner", "exo", "root--")):
+            return True
+    if muted and width > 0 and height > 0 and area < 120_000 and (width <= 360 or height <= 280):
+        return True
     return False
 
 
@@ -89,29 +134,46 @@ def _ffmpeg_cookies(cookies: list[dict]) -> str:
 
 async def _get_main_playing_video_url(page) -> tuple[str, str] | None:
     """
-    Return (HTTP URL, frame URL) of the largest (main) video element,
-    checking the main frame and all child iframes.
-    Prefers currentSrc (what's actually playing) over the src attribute.
+    Return (HTTP URL, frame URL) of the largest non-ad video element across
+    the main frame and all child iframes. Prefers currentSrc over src.
     """
     _js = '''() => {
         const videos = Array.from(document.querySelectorAll('video'));
         if (!videos.length) return null;
-        const main = videos.reduce((best, v) => {
-            const area = (v.offsetWidth || 0) * (v.offsetHeight || 0);
-            const bestArea = (best.offsetWidth || 0) * (best.offsetHeight || 0);
-            return area > bestArea ? v : best;
-        }, videos[0]);
-        const u = main.currentSrc || main.getAttribute('src') || '';
-        return (u && !u.startsWith('blob:') && u.startsWith('http')) ? u : null;
+        const ranked = videos
+            .map(v => ({
+                url: v.currentSrc || v.getAttribute('src') || '',
+                area: Math.round((v.offsetWidth || 0) * (v.offsetHeight || 0)),
+            }))
+            .filter(item => item.url && !item.url.startsWith('blob:') && item.url.startsWith('http'));
+        if (!ranked.length) return null;
+        ranked.sort((a, b) => b.area - a.area);
+        return ranked;
     }'''
+    best: tuple[str, str, int] | None = None
     for target in [page, *page.frames[1:]]:
         try:
-            result = await target.evaluate(_js)
-            if result:
-                logger.info(f"Main video DOM currentSrc: {result[:100]}")
-                return result, target.url
+            raw = await target.evaluate(_js)
         except Exception:
-            pass
+            continue
+        if not raw:
+            continue
+        items = [raw] if isinstance(raw, (str, dict)) else raw
+        for item in items:
+            if isinstance(item, str):
+                cand_url, area = item, 0
+            elif isinstance(item, dict):
+                cand_url, area = item.get("url") or "", int(item.get("area") or 0)
+            else:
+                continue
+            if not cand_url or _is_ad_video_url(cand_url):
+                continue
+            if best is None or area > best[2]:
+                best = (cand_url, target.url, area)
+            break
+    if best:
+        logger.info(f"Main video DOM currentSrc: {best[0][:100]}")
+        return best[0], best[1]
     return None
 
 
@@ -203,27 +265,195 @@ async def _detect_direct_video_embed(url: str, user_agent: str) -> tuple[str, st
     return video_url, html
 
 
+_YTDLP_PCT_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
+
+
+def _parse_ffmpeg_time_s(value: str) -> float | None:
+    """Parse ffmpeg `out_time=` (`HH:MM:SS.xx`) into seconds."""
+    parts = value.strip().split(":")
+    if len(parts) != 3:
+        return None
+    try:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+    except ValueError:
+        return None
+
+
+def _finalize_downloaded_mp4(out_path: str, label: str) -> str | None:
+    """Normalize quality, validate MP4 container, and return serving URL or None."""
+    if not os.path.exists(out_path) or os.path.getsize(out_path) <= 10_000:
+        return None
+    final_path = ensure_min_quality(out_path)
+    if not _validate_mp4(final_path):
+        logger.warning(f"{label}: file failed MP4 validation — discarding")
+        try:
+            os.remove(final_path)
+        except Exception:
+            pass
+        return None
+    final_filename = os.path.basename(final_path)
+    size_kb = os.path.getsize(final_path) // 1024
+    logger.info(f"{label} succeeded: {size_kb}KB → {final_filename}")
+    return f"{_settings.base_url}/temp_storage/{final_filename}"
+
+
+async def _stream_ffmpeg_download(
+    cmd: list[str],
+    out_path: str,
+    timeout_s: float,
+    total_duration_s: float | None = None,
+    progress_callback=None,
+    label: str = "ffmpeg download",
+) -> str | None:
+    """Run ffmpeg download while streaming duration and percentage progress."""
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stderr_chunks: list[bytes] = []
+    duration_ref = [total_duration_s if total_duration_s and total_duration_s > 0 else None]
+    last_time_s = [0.0]
+    last_pct = [-1]
+
+    def _emit_pct(pct: int) -> None:
+        if progress_callback and pct != last_pct[0]:
+            last_pct[0] = pct
+            progress_callback(pct)
+
+    def _emit_from_time() -> None:
+        if duration_ref[0] and last_time_s[0] > 0:
+            _emit_pct(min(99, max(0, int(last_time_s[0] / duration_ref[0] * 100))))
+
+    async def _read_stderr() -> None:
+        buf = ""
+        while proc.stderr:
+            chunk = await proc.stderr.read(4096)
+            if not chunk:
+                break
+            stderr_chunks.append(chunk)
+            if duration_ref[0] is None:
+                buf += chunk.decode(errors="replace")
+                parsed = _parse_ffmpeg_duration(buf)
+                if parsed and parsed > 0:
+                    duration_ref[0] = parsed
+                    _emit_from_time()
+                buf = buf[-256:]
+
+    async def _read_stdout() -> None:
+        while proc.stdout:
+            line = await proc.stdout.readline()
+            if not line:
+                break
+            line_str = line.decode(errors="replace").strip()
+            if line_str.startswith("out_time="):
+                current_s = _parse_ffmpeg_time_s(line_str[len("out_time="):])
+                if current_s is not None:
+                    last_time_s[0] = current_s
+                    _emit_from_time()
+
+    async def _run_and_wait() -> None:
+        await asyncio.gather(_read_stdout(), _read_stderr())
+        await proc.wait()
+
+    if progress_callback:
+        _emit_pct(0)
+    try:
+        await asyncio.wait_for(_run_and_wait(), timeout=timeout_s)
+    except asyncio.TimeoutError:
+        proc.kill()
+        logger.warning(f"{label} timed out ({timeout_s:.0f}s)")
+        return None
+
+    if proc.returncode == 0:
+        url = _finalize_downloaded_mp4(out_path, label)
+        if url:
+            _emit_pct(100)
+            return url
+    err_tail = b"".join(stderr_chunks).decode(errors="replace")[-300:]
+    logger.warning(f"{label} failed (rc={proc.returncode}): {err_tail}")
+    return None
+
+
+async def _stream_ytdlp_download(
+    cmd: list[str],
+    out_path: str,
+    timeout_s: float,
+    progress_callback=None,
+    label: str = "yt-dlp download",
+    quiet_unsupported: bool = False,
+) -> str | None:
+    """Run yt-dlp download with `--newline`, streaming percentage progress."""
+    full_cmd = [cmd[0], "--newline", *cmd[1:]]
+    proc = await asyncio.create_subprocess_exec(
+        *full_cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stderr_chunks: list[bytes] = []
+    last_pct = [-1]
+
+    def _emit_pct(pct: int) -> None:
+        if progress_callback and pct != last_pct[0]:
+            last_pct[0] = pct
+            progress_callback(pct)
+
+    async def _read_stdout() -> None:
+        while proc.stdout:
+            line = await proc.stdout.readline()
+            if not line:
+                break
+            if progress_callback:
+                m = _YTDLP_PCT_RE.search(line.decode(errors="replace"))
+                if m:
+                    _emit_pct(min(99, max(0, int(float(m.group(1))))))
+
+    async def _read_stderr() -> None:
+        while proc.stderr:
+            chunk = await proc.stderr.read(4096)
+            if not chunk:
+                break
+            stderr_chunks.append(chunk)
+
+    async def _run_and_wait() -> None:
+        await asyncio.gather(_read_stdout(), _read_stderr())
+        await proc.wait()
+
+    if progress_callback:
+        _emit_pct(0)
+    try:
+        await asyncio.wait_for(_run_and_wait(), timeout=timeout_s)
+    except asyncio.TimeoutError:
+        proc.kill()
+        logger.warning(f"{label} timed out ({timeout_s:.0f}s)")
+        return None
+
+    if proc.returncode == 0:
+        url = _finalize_downloaded_mp4(out_path, label)
+        if url:
+            _emit_pct(100)
+            return url
+    stderr_text = b"".join(stderr_chunks).decode(errors="replace")
+    if quiet_unsupported and ("Unsupported URL" in stderr_text or "Unable to extract" in stderr_text):
+        logger.debug(f"yt-dlp: site not supported or no video found ({cmd[-1][:60]})")
+    else:
+        logger.warning(f"{label} failed (rc={proc.returncode}): {stderr_text[-300:]}")
+    return None
+
+
 async def _try_ytdlp_on_page(
     url: str,
     user_agent: str,
     referer: str | None = None,
     timeout_s: int = 90,
+    total_duration_s: float | None = None,
+    progress_callback=None,
 ) -> str | None:
-    """
-    Try yt-dlp directly on a web page URL.
-
-    yt-dlp has extractors for hundreds of video hosting platforms and a
-    generic extractor that understands jwplayer, video.js, and similar
-    embedded players.  It also handles token refresh for HLS streams and
-    cookie-based auth — things that raw ffmpeg can't do.
-
-    Returns a localhost temp URL for the downloaded file, or None when
-    yt-dlp doesn't support the site or the download fails.
-    """
+    """Try yt-dlp directly on a web page URL and return a local temp URL."""
+    timeout_s = int(_download_budget_s(timeout_s, total_duration_s))
     storage = _settings.temp_storage_dir
     os.makedirs(storage, exist_ok=True)
-    filename = f"{uuid.uuid4().hex}.mp4"
-    out_path = os.path.join(storage, filename)
+    out_path = os.path.join(storage, f"{uuid.uuid4().hex}.mp4")
 
     cmd = [
         "yt-dlp",
@@ -237,36 +467,14 @@ async def _try_ytdlp_on_page(
     ]
     logger.info(f"yt-dlp page extraction: {url[:100]}")
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        return await _stream_ytdlp_download(
+            cmd,
+            out_path,
+            timeout_s=timeout_s,
+            progress_callback=progress_callback,
+            label="yt-dlp page extraction",
+            quiet_unsupported=True,
         )
-        try:
-            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
-        except asyncio.TimeoutError:
-            proc.kill()
-            logger.warning(f"yt-dlp page extraction timed out ({timeout_s}s)")
-            return None
-
-        if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 10_000:
-            final_path = ensure_min_quality(out_path)
-            if not _validate_mp4(final_path):
-                logger.warning("yt-dlp page extraction: file failed MP4 validation — discarding")
-                try:
-                    os.remove(final_path)
-                except Exception:
-                    pass
-                return None
-            size_kb = os.path.getsize(final_path) // 1024
-            logger.info(f"yt-dlp page extraction succeeded: {size_kb}KB → {os.path.basename(final_path)}")
-            return f"{_settings.base_url}/temp_storage/{os.path.basename(final_path)}"
-
-        stderr_text = (stderr or b"").decode(errors="replace")
-        if "Unsupported URL" in stderr_text or "Unable to extract" in stderr_text:
-            logger.debug(f"yt-dlp: site not supported or no video found ({url[:60]})")
-        else:
-            logger.warning(f"yt-dlp page extraction failed (rc={proc.returncode}): {stderr_text[-300:]}")
     except Exception as e:
         logger.warning(f"yt-dlp page extraction error: {e}")
     return None
@@ -277,21 +485,17 @@ async def _download_embed_video(
     referer: str,
     user_agent: str = "",
     timeout_s: int = 300,
+    progress_callback=None,
 ) -> str | None:
     """
-    Download a direct embed video using ffmpeg (mp4/webm/m3u8) with curl as
-    fallback for plain files.  Resizes to 720p if needed.
-    Each attempt gets timeout_s plus the video's length, read from its header
-    first, so a long video from a CDN paced near playback speed is not cut off.
+    Download a direct embed video using ffmpeg (mp4/webm/m3u8) with yt-dlp fallback.
+    Each attempt gets timeout_s plus the video's length so paced CDNs are not cut off.
     Returns a localhost URL or None on failure.
     """
     storage = _settings.temp_storage_dir
     os.makedirs(storage, exist_ok=True)
     length = await asyncio.to_thread(probe_remote_duration, video_url, referer, user_agent)
     budget_s = _download_budget_s(timeout_s, length)
-
-    v_lower = video_url.lower()
-    is_m3u8 = ".m3u8" in v_lower or "m3u8" in urlparse(video_url).path.lower()
 
     ffmpeg_exe = None
     try:
@@ -301,8 +505,7 @@ async def _download_embed_video(
 
     # ── Primary: ffmpeg stream-copy (fast, handles m3u8 + direct video) ──────
     if ffmpeg_exe:
-        filename = f"{uuid.uuid4().hex}.mp4"
-        out_path = os.path.join(storage, filename)
+        out_path = os.path.join(storage, f"{uuid.uuid4().hex}.mp4")
         ffmpeg_headers = f"Referer: {referer}\r\n"
         if user_agent:
             ffmpeg_headers += f"User-Agent: {user_agent}\r\n"
@@ -311,36 +514,27 @@ async def _download_embed_video(
             "-headers", ffmpeg_headers,
             "-i", video_url,
             "-c", "copy",
+            "-progress", "pipe:1",
+            "-nostats",
             out_path,
         ]
         logger.info(f"ffmpeg embed download: {video_url[:100]}")
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
         try:
-            _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=budget_s)
-        except asyncio.TimeoutError:
-            proc.kill()
-            logger.warning(f"ffmpeg embed download timed out ({budget_s:.0f}s)")
-            stderr_bytes = b""
-        if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 10_000:
-            final_path = ensure_min_quality(out_path)
-            if _validate_mp4(final_path):
-                size_kb = os.path.getsize(final_path) // 1024
-                logger.info(f"ffmpeg embed download succeeded: {size_kb}KB → {os.path.basename(final_path)}")
-                return f"{_settings.base_url}/temp_storage/{os.path.basename(final_path)}"
-            try:
-                os.remove(final_path)
-            except Exception:
-                pass
-        err_tail = (stderr_bytes or b"").decode(errors="replace")[-200:]
-        logger.warning(f"ffmpeg embed download failed (rc={proc.returncode}): {err_tail}")
+            url = await _stream_ffmpeg_download(
+                cmd,
+                out_path,
+                timeout_s=budget_s,
+                total_duration_s=length,
+                progress_callback=progress_callback,
+                label="ffmpeg embed download",
+            )
+            if url:
+                return url
+        except Exception as e:
+            logger.warning(f"ffmpeg embed download error: {e}")
 
     # ── Fallback: yt-dlp (handles auth-gated HLS, encrypted segments, etc.) ──
-    filename = f"{uuid.uuid4().hex}.mp4"
-    out_path = os.path.join(storage, filename)
+    out_path = os.path.join(storage, f"{uuid.uuid4().hex}.mp4")
     ytdlp_cmd = [
         "yt-dlp",
         "--no-playlist",
@@ -355,31 +549,13 @@ async def _download_embed_video(
 
     logger.info(f"yt-dlp embed fallback: {video_url[:100]}")
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *ytdlp_cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        return await _stream_ytdlp_download(
+            ytdlp_cmd,
+            out_path,
+            timeout_s=budget_s,
+            progress_callback=progress_callback,
+            label="yt-dlp embed fallback",
         )
-        try:
-            _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=budget_s)
-        except asyncio.TimeoutError:
-            proc.kill()
-            logger.warning(f"yt-dlp embed fallback timed out ({budget_s:.0f}s)")
-            return None
-        if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 10_000:
-            final_path = ensure_min_quality(out_path)
-            if not _validate_mp4(final_path):
-                logger.warning("yt-dlp embed fallback: file failed validation — discarding")
-                try:
-                    os.remove(final_path)
-                except Exception:
-                    pass
-                return None
-            size_kb = os.path.getsize(final_path) // 1024
-            logger.info(f"yt-dlp embed fallback succeeded: {size_kb}KB → {os.path.basename(final_path)}")
-            return f"{_settings.base_url}/temp_storage/{os.path.basename(final_path)}"
-        err_tail = (stderr_bytes or b"").decode(errors="replace")[-300:]
-        logger.warning(f"yt-dlp embed fallback failed (rc={proc.returncode}): {err_tail}")
     except Exception as e:
         logger.warning(f"yt-dlp embed fallback error: {e}")
     return None
@@ -410,12 +586,11 @@ async def _download_video_direct(
     the browser session's Cloudflare clearance.
     """
     timeout_s = _download_budget_s(timeout_s, total_duration_s)
+    storage = _settings.temp_storage_dir
+    os.makedirs(storage, exist_ok=True)
     try:
         ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-        storage = _settings.temp_storage_dir
-        os.makedirs(storage, exist_ok=True)
-        filename = f"{uuid.uuid4().hex}.mp4"
-        out_path = os.path.join(storage, filename)
+        out_path = os.path.join(storage, f"{uuid.uuid4().hex}.mp4")
         cmd = [
             ffmpeg_exe, "-y",
             "-user_agent", user_agent,
@@ -428,81 +603,16 @@ async def _download_video_direct(
             out_path,
         ]
         logger.info(f"ffmpeg direct download: {video_url[:100]}")
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        url = await _stream_ffmpeg_download(
+            cmd,
+            out_path,
+            timeout_s=timeout_s,
+            total_duration_s=total_duration_s,
+            progress_callback=progress_callback,
+            label="ffmpeg download",
         )
-
-        stderr_chunks: list[bytes] = []
-
-        async def _drain_stderr() -> None:
-            try:
-                while True:
-                    chunk = await proc.stderr.read(4096)
-                    if not chunk:
-                        break
-                    stderr_chunks.append(chunk)
-            except Exception:
-                pass
-
-        stderr_task = asyncio.create_task(_drain_stderr())
-
-        # Stream stdout for real-time progress (ffmpeg -progress pipe:1 output)
-        deadline = asyncio.get_event_loop().time() + timeout_s
-        try:
-            while True:
-                remaining = deadline - asyncio.get_event_loop().time()
-                if remaining <= 0:
-                    proc.kill()
-                    logger.warning(f"ffmpeg download timed out ({timeout_s}s)")
-                    break
-                try:
-                    line = await asyncio.wait_for(proc.stdout.readline(), timeout=min(remaining, 10))
-                except asyncio.TimeoutError:
-                    if asyncio.get_event_loop().time() >= deadline:
-                        proc.kill()
-                        logger.warning(f"ffmpeg download timed out ({timeout_s}s)")
-                    break
-                if not line:
-                    break
-                line_str = line.decode(errors="replace").strip()
-                if line_str.startswith("out_time=") and total_duration_s and total_duration_s > 0:
-                    time_str = line_str[len("out_time="):]
-                    try:
-                        parts = time_str.split(":")
-                        current_s = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
-                        pct = min(99, int(current_s / total_duration_s * 100))
-                        if progress_callback:
-                            progress_callback(pct)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-
-        await proc.wait()
-        stderr_task.cancel()
-        try:
-            await asyncio.wait_for(stderr_task, timeout=2)
-        except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
-            pass
-        stderr = b"".join(stderr_chunks)
-
-        if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 10_000:
-            final_path = ensure_min_quality(out_path)
-            if not _validate_mp4(final_path):
-                logger.warning("ffmpeg download: file failed MP4 validation — discarding")
-                try:
-                    os.remove(final_path)
-                except Exception:
-                    pass
-            else:
-                final_filename = os.path.basename(final_path)
-                size_kb = os.path.getsize(final_path) // 1024
-                logger.info(f"ffmpeg download succeeded: {size_kb}KB → {final_filename}")
-                return f"{_settings.base_url}/temp_storage/{final_filename}"
-        err_tail = (stderr or b'').decode(errors='replace')[-300:]
-        logger.warning(f"ffmpeg download failed (rc={proc.returncode}): {err_tail}")
+        if url:
+            return url
     except Exception as e:
         logger.warning(f"ffmpeg download error: {e}")
 
@@ -514,9 +624,7 @@ async def _download_video_direct(
     is_manifest = r_path.endswith(".m3u8") or r_path.endswith(".mpd") or "m3u8" in v_lower
     logger.info(f"yt-dlp {'manifest' if is_manifest else 'direct'} fallback: {video_url[:100]}")
     try:
-        storage = _settings.temp_storage_dir
-        filename = f"{uuid.uuid4().hex}.mp4"
-        out_path = os.path.join(storage, filename)
+        out_path = os.path.join(storage, f"{uuid.uuid4().hex}.mp4")
         cmd = [
             "yt-dlp",
             "--no-playlist",
@@ -527,32 +635,13 @@ async def _download_video_direct(
             "-o", out_path,
             video_url,
         ]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        return await _stream_ytdlp_download(
+            cmd,
+            out_path,
+            timeout_s=timeout_s,
+            progress_callback=progress_callback,
+            label="yt-dlp download",
         )
-        try:
-            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
-        except asyncio.TimeoutError:
-            proc.kill()
-            logger.warning(f"yt-dlp download timed out ({timeout_s}s)")
-            return None
-        if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 10_000:
-            final_path = ensure_min_quality(out_path)
-            if not _validate_mp4(final_path):
-                logger.warning("yt-dlp download: file failed MP4 validation — discarding")
-                try:
-                    os.remove(final_path)
-                except Exception:
-                    pass
-            else:
-                final_filename = os.path.basename(final_path)
-                size_kb = os.path.getsize(final_path) // 1024
-                logger.info(f"yt-dlp download succeeded: {size_kb}KB → {final_filename}")
-                return f"{_settings.base_url}/temp_storage/{final_filename}"
-        err_tail = (stderr or b'').decode(errors='replace')[-300:]
-        logger.warning(f"yt-dlp download failed (rc={proc.returncode}): {err_tail}")
     except Exception as e:
         logger.warning(f"yt-dlp download error: {e}")
 

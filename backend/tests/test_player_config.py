@@ -220,3 +220,92 @@ def test_only_api_answers_are_read(resource_type, content_type):
     body = '{"file": "https://cdn.example/v.m3u8"}'
 
     assert api_media_urls(resource_type, content_type, body, API) == []
+
+
+# ── JS click facades & reversed-token gateways ────────────────────────────────
+
+import base64  # noqa: E402
+from app.services.scraper.player_config import _extract_gateway_redirect  # noqa: E402
+
+
+def _b64(text: str) -> str:
+    return base64.b64encode(text.encode()).decode()
+
+
+def test_player_frames_decodes_wp_btn_iframe_base64_configs():
+    mirror1 = "https://watch.example/searcho/?xd=one"
+    mirror2 = "https://watch.example/searcho/?ed=two"
+    ad_url = "https://ads.doubleclick.net/frame"
+    html = f"""
+    <a class="wp-btn-iframe__shortcode" data-localize="m1">Mirror 1</a>
+    <script>
+      var m1 = {{"video_id":"abc","iframe_url":"{_b64(mirror1).rstrip('=')}"}};
+      var m2 = {{"video_id":"def","iframe_url":"{_b64(mirror2)}"}};
+      var ad = {{"video_id":"ad","iframe_url":"{_b64(ad_url)}"}};
+    </script>
+    """
+    assert player_frames(html, PAGE) == [mirror1, mirror2]
+
+
+def test_extract_gateway_redirect_reverses_concatenated_data_tokens():
+    # Token reversed: "https" -> split reversed chunks "tp" + "ths" -> concat "tpths" -> wait:
+    # Let's construct chunk parts whose concatenation reversed equals "tok_abc123"
+    expected_token = "tok_abc123"
+    fwd = expected_token[::-1]  # "321cba_kot"
+    p1, p2, p3 = fwd[:3], fwd[3:6], fwd[6:]
+    gateway_url = "https://watch.example/searcho/?xd=foo"
+    gateway_html = f"""
+    <div id="box" class="stream-box" data-a1="{p1}" data-b2="{p2}" data-c3="{p3}"></div>
+    <script>
+      window.cfg = {{
+        base: 'https://watch.example/searcho/',
+        rtype: 'x',
+        keys: ['data-a1', 'data-b2', 'data-c3']
+      }};
+    </script>
+    """
+    assert _extract_gateway_redirect(gateway_html, gateway_url) == (
+        f"https://watch.example/searcho/?xr={expected_token}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_find_player_streams_unwraps_multi_hop_gateway_to_packed_embed():
+    gateway_in = "https://watch.example/searcho/?xd=123"
+    token = "dest999"
+    gateway_out = f"https://watch.example/searcho/?xr={token}"
+    embed = "https://player.example/e/abc123"
+
+    landing_html = f'<script>var cfg = {{"iframe_url": "{_b64(gateway_in)}"}};</script>'
+    gateway_html = f"""
+    <div data-k1="{token[::-1][:4]}" data-k2="{token[::-1][4:]}"></div>
+    <script>window.cfg = {{ base: '/searcho/', rtype: 'x', keys: ['data-k1', 'data-k2'] }};</script>
+    """
+    seen = []
+    pages = {
+        PAGE: landing_html,
+        gateway_in: gateway_html,
+        gateway_out: f"REDIRECT {embed}",
+        embed: PACKED,
+    }
+    async with client_for(pages, seen) as client:
+        found = await find_player_streams(PAGE, "UA", client=client)
+
+    assert [(s.url, s.player_page) for s in found.streams] == [
+        ("https://cdn.example/hls/abc/master.m3u8?t=x", embed)
+    ]
+    assert seen[1] == (gateway_in, PAGE)
+    assert seen[2] == (gateway_out, gateway_in)
+    assert seen[3] == (embed, gateway_in)
+
+
+@pytest.mark.asyncio
+async def test_find_player_streams_blocks_private_ip_targets_in_encoded_facades():
+    private_target = "http://127.0.0.1/secret"
+    landing_html = f'<script>var m = {{"iframe_url": "{_b64(private_target)}"}};</script>'
+    seen = []
+    async with client_for({PAGE: landing_html}, seen) as client:
+        found = await find_player_streams(PAGE, "UA", client=client)
+
+    assert found.streams == []
+    assert [url for url, _ in seen] == [PAGE]

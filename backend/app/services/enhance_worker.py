@@ -191,13 +191,19 @@ def _prune_expired_checkpoints_and_jobs(now: Optional[float] = None) -> None:
     if cleanup_inputs:
         cleanup_paths(cleanup_inputs)
 
+    try:
+        from app.services.queue import video_queue
+        video_keys = video_queue.active_checkpoint_keys()
+    except Exception:
+        video_keys = set()
+
     cleanup_stale_storage(
         settings.temp_storage_dir,
         checkpoint_ttl_seconds=ttl,
         temp_storage_ttl_seconds=settings.temp_storage_ttl_seconds,
         now=current_time,
         protected_filenames=collect_protected_filenames(),
-        active_checkpoint_keys=_active_checkpoint_keys(),
+        active_checkpoint_keys=_active_checkpoint_keys() | video_keys,
         remove_orphan_work_dirs=False,
     )
 
@@ -249,6 +255,8 @@ def reconcile_checkpoints_on_startup(now: Optional[float] = None) -> CleanupRepo
     )
     with _lock:
         for manifest in report.resumable_manifests:
+            if str(manifest.get("kind") or "enhance").lower() != "enhance":
+                continue
             job_id = str(manifest.get("job_id") or "")
             existing = _jobs.get(job_id)
             if existing and existing.status in ("queued", "processing"):

@@ -48,6 +48,7 @@ _WORD_RE = re.compile(r"[a-z0-9]+")
 
 # Pre-rolls and outstream ads run up to a minute.
 _AD_MAX_SECONDS = 60
+MIN_FULL_VIDEO_SECONDS = _AD_MAX_SECONDS
 # A download shorter than this share of the expected length is not the video.
 _MIN_EXPECTED_SHARE = 0.5
 # A file within this share of the declared length is the declared video.
@@ -279,7 +280,10 @@ def extract_page_facts(soup: BeautifulSoup | None, page_url: str) -> PageVideoFa
     if soup:
         declared += _microdata_content_urls(soup) + _social_video_urls(soup)
     content_urls = tuple(dict.fromkeys(
-        url.strip() for url in declared if isinstance(url, str) and url.strip().startswith("http")
+        u for raw in declared
+        if isinstance(raw, str)
+        and (u := raw.strip()).startswith("http")
+        and (u.rstrip("/") != page_url.rstrip("/") or _is_media_file(u))
     ))
     duration = next(
         (d for d in (_parse_duration_seconds(obj.get("duration")) for obj in objects) if d),
@@ -350,10 +354,15 @@ def rank_candidates(
             continue
 
         score, reasons = 0, []
+        element = by_src.get(url)
+        short_element = bool(
+            element and element.duration is not None and element.duration < _AD_MAX_SECONDS
+            and not _matches_declared_length(element.duration, facts.duration)
+        )
         if any(_same_file(url, content) for content in facts.content_urls):
             score += _SCORE_CONTENT_URL
             reasons.append("matches the page's declared video")
-        if url == main_src:
+        if url == main_src and not short_element:
             score += _SCORE_MAIN_ELEMENT
             reasons.append("main player element")
         if _has_video_id(url, facts.video_id):
@@ -361,7 +370,9 @@ def rank_candidates(
             reasons.append(f"contains page video id {facts.video_id}")
         trusted = score > 0
 
-        element = by_src.get(url)
+        if short_element:
+            score += _SCORE_PREVIEW
+            reasons.append(f"short {element.duration:.0f}s clip element")
         if element and _is_preview_element(element):
             score += _SCORE_PREVIEW
             reasons.append("preview clip element")
@@ -433,7 +444,11 @@ def vet_candidates(
     shorter. Kept candidates come longest first (renditions of the same
     length best quality first), unprobed last.
     """
-    longest = max((probed[c.url] for c in candidates if probed.get(c.url)), default=None)
+    long_lengths = [
+        probed[c.url] for c in candidates
+        if probed.get(c.url) is not None and (declared_s or probed[c.url] >= _AD_MAX_SECONDS)
+    ]
+    longest = max(long_lengths, default=None)
     kept: list[Candidate] = []
     skipped: list[tuple[str, str]] = []
     for c in candidates:
@@ -453,6 +468,10 @@ def vet_candidates(
         length = probed.get(c.url)
         if length is None:
             return (2, 0, 0.0)
+        # When page duration is unknown, keep <60s clips behind unprobed full streams
+        # so a 12s pre-roll/teaser never shadows a real 4h HLS stream that failed to probe.
+        if not declared_s and length < _AD_MAX_SECONDS:
+            return (3, -_quality(c.url), -length)
         near_longest = longest is not None and length >= longest * (1 - _LENGTH_MATCH_SHARE)
         return (0 if near_longest else 1, -_quality(c.url), -length)
 

@@ -12,6 +12,7 @@ interface ActivePipelinesDashboardProps {
   translateJobs: TranslateJobItem[];
   enhanceJobs: EnhanceJobItem[];
   onCancelDownload: (job: DownloadJob) => void;
+  onResumeDownload?: (job: DownloadJob) => void;
   onCancelTranslate: (localId: string) => void;
   onCancelEnhance: (localId: string) => void;
   onResumeEnhance?: (localId: string) => void;
@@ -24,6 +25,7 @@ export function ActivePipelinesDashboard({
   translateJobs,
   enhanceJobs,
   onCancelDownload,
+  onResumeDownload,
   onCancelTranslate,
   onCancelEnhance,
   onResumeEnhance,
@@ -31,7 +33,7 @@ export function ActivePipelinesDashboard({
   onDismissEnhance,
 }: ActivePipelinesDashboardProps) {
   const activeCount =
-    downloads.filter((d) => d.status !== "done" && d.status !== "failed" && d.status !== "cancelled").length +
+    downloads.filter((d) => d.status !== "done" && d.status !== "failed" && d.status !== "interrupted" && d.status !== "cancelled").length +
     translateJobs.filter((tj) => tj.data.status !== "done" && tj.data.status !== "failed").length +
     enhanceJobs.filter(
       (ej) => ej.data.status !== "done" && ej.data.status !== "failed" && ej.data.status !== "interrupted" && ej.data.status !== "cancelled"
@@ -63,6 +65,8 @@ export function ActivePipelinesDashboard({
                 ? "border-green-500/25"
                 : dl.status === "failed"
                 ? "border-red-500/40 bg-red-500/5"
+                : dl.status === "interrupted"
+                ? "border-amber-500/40 bg-amber-500/5"
                 : dl.phase === "heavy_pass_recording"
                 ? "border-red-500/25"
                 : "border-indigo-500/20"
@@ -99,6 +103,8 @@ export function ActivePipelinesDashboard({
                       ? "text-green-400"
                       : dl.status === "failed"
                       ? "text-red-400"
+                      : dl.status === "interrupted"
+                      ? "text-amber-300"
                       : dl.phase === "heavy_pass_recording"
                       ? "text-red-400 font-mono"
                       : "text-gray-400"
@@ -108,9 +114,19 @@ export function ActivePipelinesDashboard({
                     <span className="flex items-center gap-1.5">
                       <span>Recording stream…</span>
                       <RecordingTimer startedAt={dl.recordingStartedAt} />
+                      {dl.downloadProgress != null && dl.downloadProgress > 0 && (
+                        <span>({dl.downloadProgress}%)</span>
+                      )}
                     </span>
                   ) : (
-                    dl.message
+                    <span>
+                      {dl.message}
+                      {dl.phase === "fast_pass" &&
+                      dl.downloadProgress != null &&
+                      dl.downloadProgress > 0
+                        ? ` (${dl.downloadProgress}%)`
+                        : ""}
+                    </span>
                   )}
                 </p>
                 {dl.status === "failed" && dl.errorDetail && (
@@ -124,15 +140,24 @@ export function ActivePipelinesDashboard({
               </div>
 
               {dl.phase === "heavy_pass_recording" &&
-                dl.recordingStartedAt &&
-                dl.recordingDuration && (
+                (dl.downloadProgress != null && dl.downloadProgress > 0 ? (
                   <div className="w-full h-1 rounded-full overflow-hidden mt-2 bg-white/5">
-                    <RecordingProgress
-                      startedAt={dl.recordingStartedAt}
-                      durationSeconds={dl.recordingDuration}
+                    <div
+                      className="h-full bg-red-500 rounded-full transition-all duration-300"
+                      style={{ width: `${Math.min(100, dl.downloadProgress)}%` }}
                     />
                   </div>
-                )}
+                ) : (
+                  dl.recordingStartedAt &&
+                  dl.recordingDuration && (
+                    <div className="w-full h-1 rounded-full overflow-hidden mt-2 bg-white/5">
+                      <RecordingProgress
+                        startedAt={dl.recordingStartedAt}
+                        durationSeconds={dl.recordingDuration}
+                      />
+                    </div>
+                  )
+                ))}
 
               {dl.phase === "fast_pass" && dl.downloadProgress != null && (
                 <div className="w-full h-1 rounded-full overflow-hidden mt-2 bg-white/5">
@@ -144,7 +169,22 @@ export function ActivePipelinesDashboard({
               )}
             </div>
 
-            {dl.status !== "done" && dl.status !== "failed" && dl.status !== "cancelled" && (
+            {onResumeDownload &&
+              dl.jobId &&
+              dl.resumable &&
+              (dl.status === "interrupted" || dl.status === "failed") && (
+                <button
+                  type="button"
+                  title="Resume from checkpoint"
+                  onClick={() => onResumeDownload(dl)}
+                  className="shrink-0 px-2.5 py-1.5 rounded-xl bg-amber-500/15 text-amber-300 hover:bg-amber-500 hover:text-black transition-all border border-amber-500/30 text-xs font-medium flex items-center gap-1 cursor-pointer"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                  Resume
+                </button>
+              )}
+
+            {dl.status !== "done" && (dl.status !== "failed" || dl.resumable) && dl.status !== "cancelled" && (
               <button
                 type="button"
                 onClick={() => onCancelDownload(dl)}

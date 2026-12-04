@@ -6,7 +6,12 @@ this class.  Element selection uses the DOM accessibility tree (Playwright
 ARIA APIs: aria_snapshot + get_by_role) as the primary strategy, with CSS
 selector fallback for non-standard players that don't expose proper ARIA.
 """
+from __future__ import annotations
+
 import logging
+from typing import Any
+
+from app.services.scraper.media import is_ad_frame_url
 
 logger = logging.getLogger("ComputerUse")
 
@@ -26,6 +31,15 @@ class ComputerUse:
 
     def __init__(self, page):
         self._page = page
+
+    def _non_ad_targets(self) -> list[Any]:
+        """Return the main page followed by non-ad, non-blank child frames."""
+        children = [
+            f for f in self._page.frames[1:]
+            if not (getattr(f, "url", "") or "").startswith("about:")
+            and not is_ad_frame_url(getattr(f, "url", "") or "")
+        ]
+        return [self._page, *children]
 
     # ── Read operations ──────────────────────────────────────────────────────
 
@@ -69,8 +83,7 @@ class ComputerUse:
         Checks the main frame, then each child frame, in order.
         This is the most reliable click method — it survives CSS/class renames.
         """
-        targets = [self._page, *self._page.frames[1:]]
-        for target in targets:
+        for target in self._non_ad_targets():
             try:
                 kwargs: dict = {}
                 if name is not None:
@@ -89,51 +102,60 @@ class ComputerUse:
                 pass
         return False
 
-    async def click_by_selector(self, selector: str) -> bool:
-        """
-        Click by CSS selector.
-        Strategy: native Playwright click → JS click → per-frame native → per-frame JS.
-        """
-        # 1. Native Playwright click (handles scrolling into view, visibility checks)
-        try:
-            await self._page.click(selector, timeout=2500, force=False)
-            logger.info(f"Native click: {selector}")
-            return True
-        except Exception:
-            pass
+    async def _click_selector_on_target(
+        self,
+        target: Any,
+        selector: str,
+        is_main: bool,
+        prefer_dom: bool,
+    ) -> bool:
+        """Attempt click inside a single page or child frame using native/DOM strategy order."""
+        frame_label = "main" if is_main else (getattr(target, "url", "") or "")[:40]
 
-        # 2. JS click on main frame (bypasses pointer-events: none overlays)
-        try:
-            hit = await self._page.evaluate(
-                f"() => {{ const el = document.querySelector({repr(selector)}); "
-                f"if (el) {{ el.click(); return true; }} return false; }}"
-            )
-            if hit:
-                logger.info(f"JS click: {selector}")
-                return True
-        except Exception:
-            pass
-
-        # 3. Per-frame native + JS click (iframe-embedded players)
-        for frame in self._page.frames[1:]:
+        async def _dom_click() -> bool:
             try:
-                el = await frame.query_selector(selector)
-                if el and await el.is_visible():
-                    await el.click(timeout=2500, force=False)
-                    logger.info(f"Frame native click: {selector} ({frame.url[:40]})")
-                    return True
-            except Exception:
-                pass
-            try:
-                hit = await frame.evaluate(
-                    f"() => {{ const el = document.querySelector({repr(selector)}); "
-                    f"if (el) {{ el.click(); return true; }} return false; }}"
+                hit = await target.evaluate(
+                    "(sel) => { const el = document.querySelector(sel); "
+                    "if (el) { el.click(); return true; } return false; }",
+                    selector,
                 )
                 if hit:
-                    logger.info(f"Frame JS click: {selector} ({frame.url[:40]})")
+                    logger.info(f"{'DOM' if is_main else 'Frame DOM'} click: {selector}" + ("" if is_main else f" ({frame_label})"))
                     return True
             except Exception:
                 pass
+            return False
+
+        async def _native_click() -> bool:
+            try:
+                if is_main:
+                    await target.click(selector, timeout=2500, force=False)
+                else:
+                    el = await target.query_selector(selector)
+                    if not el or not await el.is_visible():
+                        return False
+                    await el.click(timeout=2500, force=False)
+                logger.info(f"{'Native' if is_main else 'Frame native'} click: {selector}" + ("" if is_main else f" ({frame_label})"))
+                return True
+            except Exception:
+                return False
+
+        steps = (_dom_click, _native_click) if prefer_dom else (_native_click, _dom_click)
+        for step in steps:
+            if await step():
+                return True
+        return False
+
+    async def click_by_selector(self, selector: str, prefer_dom: bool = False) -> bool:
+        """
+        Click by CSS selector across the main page and child frames.
+
+        When `prefer_dom=True` (e.g. JS click-facade overlays with pointer
+        click-hijacks), invokes DOM `.click()` before Playwright pointer clicks.
+        """
+        for target in self._non_ad_targets():
+            if await self._click_selector_on_target(target, selector, is_main=(target is self._page), prefer_dom=prefer_dom):
+                return True
         return False
 
     async def click(
@@ -141,6 +163,7 @@ class ComputerUse:
         selector: str | None = None,
         role: str | None = None,
         name: str | None = None,
+        prefer_dom: bool = False,
     ) -> bool:
         """
         Smart click: tries ARIA role first (when role/name are provided),
@@ -150,14 +173,13 @@ class ComputerUse:
             if await self.click_by_role(role, name=name):
                 return True
         if selector:
-            return await self.click_by_selector(selector)
+            return await self.click_by_selector(selector, prefer_dom=prefer_dom)
         return False
 
-    async def find_and_click_play(self) -> bool:
+    async def find_and_click_play(self, allow_pixel_fallback: bool = True) -> bool:
         """
         Locate and click a play button using the accessibility tree.
-        Tries a set of exact ARIA names, then non-exact variants, then pixel
-        coordinates (last resort for sandboxed iframes and canvas-based players).
+        Tries exact ARIA names, non-exact variants, and optionally pixel coordinates.
         """
         exact_names = [
             "Play", "play",
@@ -174,9 +196,7 @@ class ComputerUse:
         if await self.click_by_role("button", name="Play", exact=False):
             return True
 
-        # Last resort: pixel-based click for players that expose no ARIA / are
-        # inside sandboxed iframes where CSS/ARIA selectors cannot reach.
-        if await self.find_play_by_pixel():
+        if allow_pixel_fallback and await self.find_play_by_pixel():
             return True
 
         return False
@@ -196,8 +216,7 @@ class ComputerUse:
             "i am 18", "18+", "enter site",
         }
         clicked = 0
-        targets = [self._page, *self._page.frames[1:]]
-        for target in targets:
+        for target in self._non_ad_targets():
             try:
                 buttons = target.get_by_role("button")
                 count = await buttons.count()

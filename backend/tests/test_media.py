@@ -327,3 +327,88 @@ async def test_embed_download_time_limit_grows_with_the_videos_length(monkeypatc
 
     assert probes == [("https://cdn.example/v.mp4", "https://example.com/", "UA")]
     assert timeouts and set(timeouts) == {300 + 1917.0}
+
+
+class FakeStreamReader:
+    def __init__(self, lines: list[bytes], yield_each: bool = False):
+        self._lines = list(lines)
+        self._yield_each = yield_each
+
+    async def readline(self):
+        if self._yield_each:
+            await asyncio.sleep(0)
+        return self._lines.pop(0) if self._lines else b""
+
+    async def read(self, _n: int):
+        return self._lines.pop(0) if self._lines else b""
+
+
+@pytest.mark.asyncio
+async def test_ffmpeg_download_emits_progress_from_stderr_duration_when_length_unknown(monkeypatch, tmp_path):
+    out_file = tmp_path / "video.mp4"
+    out_file.write_bytes(b"0" * 20_000)
+
+    class FakeProc:
+        returncode = 0
+        stdout = FakeStreamReader([b"out_time=00:00:25.00\n", b"out_time=00:01:15.00\n", b"progress=end\n"], yield_each=True)
+        stderr = FakeStreamReader([b"Duration: 00:01:40.00, start: 0.0\n"])
+
+        async def wait(self):
+            return 0
+
+    async def fake_exec(*cmd, **kwargs):
+        return FakeProc()
+
+    monkeypatch.setattr(media.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(media, "_finalize_downloaded_mp4", lambda path, label: f"http://test/{os.path.basename(path)}")
+
+    updates = []
+    res = await media._stream_ffmpeg_download(
+        ["ffmpeg", "-i", "in.mp4", str(out_file)],
+        str(out_file),
+        timeout_s=30,
+        total_duration_s=None,
+        progress_callback=updates.append,
+    )
+
+    assert res == "http://test/video.mp4"
+    assert updates == [0, 25, 75, 100]
+
+
+@pytest.mark.asyncio
+async def test_ytdlp_download_streams_newline_percentage_progress(monkeypatch, tmp_path):
+    out_file = tmp_path / "yt.mp4"
+    out_file.write_bytes(b"0" * 20_000)
+
+    class FakeProc:
+        returncode = 0
+        stdout = FakeStreamReader([
+            b"[download]   0.0% of  100.00MiB\n",
+            b"[download]  42.8% of  100.00MiB\n",
+            b"[download] 100% of  100.00MiB\n",
+        ])
+        stderr = FakeStreamReader([])
+
+        async def wait(self):
+            return 0
+
+    observed_cmds = []
+
+    async def fake_exec(*cmd, **kwargs):
+        observed_cmds.append(list(cmd))
+        return FakeProc()
+
+    monkeypatch.setattr(media.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(media, "_finalize_downloaded_mp4", lambda path, label: f"http://test/{os.path.basename(path)}")
+
+    updates = []
+    res = await media._stream_ytdlp_download(
+        ["yt-dlp", "-o", str(out_file), "https://site.example/v"],
+        str(out_file),
+        timeout_s=30,
+        progress_callback=updates.append,
+    )
+
+    assert res == "http://test/yt.mp4"
+    assert "--newline" in observed_cmds[0]
+    assert updates == [0, 42, 99, 100]

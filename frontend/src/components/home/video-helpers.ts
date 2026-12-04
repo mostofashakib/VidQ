@@ -1,3 +1,4 @@
+import type { QueueJobPayload } from "@/app/api";
 import type { DownloadJob, EnhanceJobData, EnhanceJobItem, TranslateJobData, TranslateJobItem } from "@/app/jobs-context";
 import { enhanceStrategyMeta } from "@/lib/enhance-strategies";
 import type { Video, VideoDimensions } from "./types";
@@ -6,13 +7,14 @@ export const PAGE_SIZE = 20;
 export const QUEUE_TERMINAL_STATUSES = new Set(["done", "failed", "cancelled"]);
 
 export const STATUS_STYLES: Record<DownloadJob["status"], string> = {
-  extracting: "bg-yellow-500/20 text-yellow-400",
-  adding:     "bg-indigo-500/20 text-indigo-400",
-  queued:     "bg-orange-500/20 text-orange-400",
-  processing: "bg-blue-500/20 text-blue-400",
-  done:       "bg-green-500/20 text-green-400",
-  failed:     "bg-red-500/20 text-red-400",
-  cancelled:  "bg-gray-500/20 text-gray-400",
+  extracting:  "bg-yellow-500/20 text-yellow-400",
+  adding:      "bg-indigo-500/20 text-indigo-400",
+  queued:      "bg-orange-500/20 text-orange-400",
+  processing:  "bg-blue-500/20 text-blue-400",
+  interrupted: "bg-amber-500/20 text-amber-400",
+  done:        "bg-green-500/20 text-green-400",
+  failed:      "bg-red-500/20 text-red-400",
+  cancelled:   "bg-gray-500/20 text-gray-400",
 };
 
 export function formatDuration(seconds?: number | null, fallback = "Unknown"): string {
@@ -49,6 +51,67 @@ export function translatePhaseMessage(data: TranslateJobData): string {
     case "burning": return `Burning subtitles… ${data.overall_progress}%`;
     default: return "Processing subtitles…";
   }
+}
+
+export function downloadCheckpointMessage(dl: { status: string; recordedSeconds?: number; error?: string | null }): string {
+  const saved = dl.recordedSeconds && dl.recordedSeconds > 0 ? formatDuration(dl.recordedSeconds) : null;
+  if (dl.status === "interrupted") {
+    return saved
+      ? `Paused at checkpoint (${saved} saved) — ready to resume`
+      : "Paused at checkpoint — ready to resume";
+  }
+  return saved ? `Recording failed (${saved} checkpoint saved)` : "Recording failed";
+}
+
+export function mergeServerQueueJobs(
+  prev: DownloadJob[],
+  serverJobs: QueueJobPayload[],
+): DownloadJob[] {
+  const byId = new Map(serverJobs.map((j) => [j.job_id, j]));
+  const next = prev
+    .map((item) => {
+      if (!item.jobId) return item;
+      const match = byId.get(item.jobId);
+      if (!match) {
+        return item.status === "done" ? item : null;
+      }
+      return {
+        ...item,
+        status: match.status as DownloadJob["status"],
+        resumable: Boolean(match.resumable),
+        recordedSeconds: match.recorded_seconds ?? item.recordedSeconds,
+        downloadProgress: match.download_progress ?? item.downloadProgress,
+        recordingDuration: match.recording_duration ?? item.recordingDuration,
+        errorDetail: match.error ?? item.errorDetail,
+      };
+    })
+    .filter((item): item is DownloadJob => item !== null);
+  const existingIds = new Set(next.map((item) => item.jobId));
+  for (const sj of serverJobs) {
+    if (
+      !existingIds.has(sj.job_id) &&
+      (sj.status === "interrupted" || sj.status === "queued" || sj.status === "processing" || sj.resumable)
+    ) {
+      next.unshift({
+        localId: `server-dl-${sj.job_id}`,
+        jobId: sj.job_id,
+        url: sj.url,
+        title: sj.title ?? undefined,
+        status: sj.status as DownloadJob["status"],
+        message:
+          sj.status === "interrupted" || sj.status === "failed"
+            ? downloadCheckpointMessage({ status: sj.status, recordedSeconds: sj.recorded_seconds })
+            : phaseMessage(sj.phase ?? undefined),
+        phase: sj.phase ?? undefined,
+        resumable: Boolean(sj.resumable),
+        recordedSeconds: sj.recorded_seconds,
+        downloadProgress: sj.download_progress ?? undefined,
+        recordingDuration: sj.recording_duration ?? undefined,
+        errorDetail: sj.error ?? undefined,
+      });
+    }
+  }
+  return next;
 }
 
 export function enhanceStrategyLabel(strategy?: string): string {

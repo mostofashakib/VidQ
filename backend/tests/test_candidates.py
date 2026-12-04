@@ -406,3 +406,16 @@ def test_equal_length_files_prefer_an_adaptive_stream_then_the_highest_resolutio
 
     assert [c.url for c in with_hls.kept] == [hls.url, mid.url, low.url]
     assert [c.url for c in files_only.kept] == [hd.url, mid.url, low.url]
+
+
+def test_short_preroll_in_main_element_does_not_gain_trust_or_beat_unprobed_stream():
+    preroll = element("https://cdn.example/intro_12s.mp4", area=921600, container="player", duration=12.0)
+    full_hls = "https://cdn.example/hls/master.m3u8"
+    facts = PageVideoFacts(content_urls=(), duration=None, video_id=None)
+
+    ranked, _ = rank_candidates([preroll.src, full_hls], [preroll], facts)
+    by_url = {c.url: c for c in ranked}
+    assert by_url[preroll.src].trusted is False
+
+    vet = vet_candidates(ranked, {preroll.src: 12.0, full_hls: None}, declared_s=None)
+    assert [c.url for c in vet.kept] == [full_hls, preroll.src]

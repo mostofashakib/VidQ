@@ -37,6 +37,7 @@ async def test_vision_calls_turn_thinking_off_too():
 
     assert await provider.call_vision("find the player", "aGVsbG8=") == {"play_selector": None}
     assert sent["think"] is False
+    assert sent["options"]["num_ctx"] == 16384
 
 
 # ── Thinking only where a call asks for it ────────────────────────────────────

@@ -2,12 +2,14 @@ import asyncio
 import base64
 import logging
 import random
+from urllib.parse import urlparse
 
 from app.config import get_settings
 from app.services.prompts import Prompts
 from app.services.scraper.html import _clean_for_interaction
 from app.services.scraper.computer_use import ComputerUse
 from app.services.scraper.candidates import VIDEO_ELEMENTS_JS, main_element, parse_video_elements
+from app.services.scraper.media import _is_ad_video_url, is_ad_frame_url, is_ad_video_entry
 from app.services.scraper.playback_graph import (
     PlaybackGraph,
     PlaybackState,
@@ -344,10 +346,21 @@ async def _bypass_cloudflare(page, llm_manager=None, max_wait: int = 30) -> bool
     return False
 
 
-_PLAYING_JS = '''() => {
-    const vs = Array.from(document.querySelectorAll('video'));
-    return vs.length > 0 && vs.some(v => !v.paused || v.currentTime > 0.5);
-}'''
+_PLAYING_JS = '''() => Array.from(document.querySelectorAll('video')).map(v => {
+    const names = [];
+    for (let n = v; n && names.length < 10; n = n.parentElement) {
+        names.push(typeof n.className === 'string' ? n.className : '', n.id || '');
+    }
+    return {
+        src: v.currentSrc || v.getAttribute('src') || '',
+        playing: (!v.paused || v.currentTime > 0.5) && !v.ended,
+        muted: !!v.muted,
+        w: v.offsetWidth || 0,
+        h: v.offsetHeight || 0,
+        area: Math.round((v.offsetWidth || 0) * (v.offsetHeight || 0)),
+        container: names.join(' '),
+    };
+})'''
 
 _IS_MEDIA_READY_JS = '''() => {
     function isLikelyMediaReady(container) {
@@ -374,23 +387,51 @@ _IS_MEDIA_READY_JS = '''() => {
 }'''
 
 
+async def _frame_is_playing(target) -> bool:
+    """True when `target` holds a non-ad <video> actively playing (not ended)."""
+    frame_url = getattr(target, "url", "") or ""
+    if is_ad_frame_url(frame_url):
+        return False
+    try:
+        res = await target.evaluate(_PLAYING_JS)
+    except Exception:
+        return False
+    if isinstance(res, bool):
+        return res
+    for item in res or ():
+        if not isinstance(item, dict) or not item.get("playing"):
+            continue
+        if is_ad_video_entry(
+            frame_url,
+            item.get("src") or "",
+            muted=bool(item.get("muted", False)),
+            area=int(item.get("area") or 0),
+            width=int(item.get("w") or 0),
+            height=int(item.get("h") or 0),
+            container=str(item.get("container") or ""),
+        ):
+            continue
+        return True
+    return False
+
+
 async def _wait_for_media_ready(page, timeout_s: int = 15) -> bool:
     """
     Poll the page AND all child frames up to `timeout_s` seconds.
-    Returns True as soon as the video is playing or the player UI is ready.
-    Prioritises _PLAYING_JS (video actively playing) over the readiness heuristic,
-    and checks child frames so iframe-embedded players are detected.
+    Returns True as soon as a real video is playing or its player UI is ready.
     """
     for _ in range(timeout_s):
         try:
-            if await page.evaluate(_PLAYING_JS):
+            if await _frame_is_playing(page):
                 logger.info("Media already playing (autoplay detected).")
                 return True
             if await page.evaluate(_IS_MEDIA_READY_JS):
                 return True
             for frame in page.frames[1:]:
+                if is_ad_frame_url(getattr(frame, "url", "") or ""):
+                    continue
                 try:
-                    if await frame.evaluate(_PLAYING_JS):
+                    if await _frame_is_playing(frame):
                         logger.info("Media playing in iframe (autoplay detected).")
                         return True
                     if await frame.evaluate(_IS_MEDIA_READY_JS):
@@ -569,7 +610,11 @@ async def _try_click(page, selector: str) -> bool:
     return await ComputerUse(page).click_by_selector(selector)
 
 
-async def _try_direct_play(page, max_click_retries: int = 3) -> bool:
+async def _try_direct_play(
+    page,
+    max_click_retries: int = 3,
+    allow_pixel_fallback: bool = True,
+) -> bool:
     """
     Heuristic play-button trigger — no LLM.
     1. Accessibility tree: find_and_click_play() via ARIA roles (most reliable).
@@ -601,7 +646,7 @@ async def _try_direct_play(page, max_click_retries: int = 3) -> bool:
     # ARIA-first: use the accessibility tree to locate the play button
     for retry_index in range(1, max_click_retries + 1):
         logger.info(f"[Agent] Trying accessibility play button click ({retry_index}/{max_click_retries}).")
-        if await cu.find_and_click_play():
+        if await cu.find_and_click_play(allow_pixel_fallback=allow_pixel_fallback):
             if await _check_after_click("accessibility play", retry_index):
                 return True
         else:
@@ -626,6 +671,9 @@ async def _try_direct_play(page, max_click_retries: int = 3) -> bool:
         '.video-js .vjs-play-control',
     ]
     for target in [page, *page.frames[1:]]:
+        t_url = getattr(target, "url", "") or ""
+        if target is not page and (t_url.startswith("about:") or is_ad_frame_url(t_url)):
+            continue
         for sel in selectors:
             try:
                 el = await target.query_selector(sel)
@@ -659,18 +707,12 @@ async def _try_direct_play(page, max_click_retries: int = 3) -> bool:
 
 
 async def _is_playing(page) -> bool:
-    """Check main frame AND all child frames (handles iframe-embedded players)."""
-    try:
-        if await page.evaluate(_PLAYING_JS):
-            return True
-    except Exception:
-        pass
+    """Check main frame AND all non-ad child frames for an active non-ad video."""
+    if await _frame_is_playing(page):
+        return True
     for frame in page.frames[1:]:
-        try:
-            if await frame.evaluate(_PLAYING_JS):
-                return True
-        except Exception:
-            pass
+        if await _frame_is_playing(frame):
+            return True
     return False
 
 
@@ -688,32 +730,32 @@ async def _wait_for_playback_started(page, timeout_s: float = 5.0, interval_s: f
 
 async def _force_play_js(page) -> bool:
     """
-    Directly call video.play() on every ready <video> element in the page and
-    all child frames.  This is the most reliable trigger in headless Chromium
-    because autoplay restrictions are lifted by default.
-    Returns True if at least one video started playing.
+    Start playback via JS on non-ad frames (ignoring tiny muted ad widgets).
+    Tries native `video.play()`, muted `video.play()`, and JWPlayer API hooks.
     """
     _play_js = '''async () => {
-        const vs = Array.from(document.querySelectorAll('video'));
+        if (typeof window.jwplayer === 'function') {
+            try { window.jwplayer().play(true); } catch (_) {}
+        }
+        const vs = Array.from(document.querySelectorAll('video'))
+            .filter(v => !(v.muted && v.offsetWidth > 0 && (v.offsetWidth * v.offsetHeight) < 120000));
         if (!vs.length) return false;
         let ok = false;
         for (const v of vs) {
-            try {
-                if (v.readyState >= 2) { await v.play(); ok = true; }
-            } catch(e) {}
+            if (v.readyState < 1) continue;
+            try { await v.play(); ok = true; continue; } catch (_) {}
+            try { v.muted = true; await v.play(); ok = true; } catch (_) {}
         }
         return ok;
     }'''
-    _check_js = '''() => {
-        const v = document.querySelector('video');
-        return v ? !v.paused : false;
-    }'''
     for target in [page, *page.frames[1:]]:
+        if is_ad_frame_url(getattr(target, "url", "") or ""):
+            continue
         try:
             started = await target.evaluate(_play_js)
             if started:
                 await asyncio.sleep(1.5)
-                if await target.evaluate(_check_js):
+                if await _frame_is_playing(target):
                     logger.info("Force JS video.play() succeeded.")
                     return True
         except Exception:
@@ -722,10 +764,22 @@ async def _force_play_js(page) -> bool:
 
 
 async def _media_session_play_and_fullscreen(page) -> bool:
-    """Try Media Session API + fullscreen on the main video element."""
+    """Try Media Session API + fullscreen on the main non-preview video element."""
     try:
         success = await page.evaluate('''async () => {
-            const vids = Array.from(document.querySelectorAll('video')).filter(v => v.readyState >= 1);
+            const isIgnored = v => {
+                const s = (v.currentSrc || v.getAttribute('src') || '').toLowerCase();
+                if (s.includes('preview') || /\\.(?:png|jpe?g|webp|gif|svg)(?:$|[?#])/.test(s)) return true;
+                const w = v.offsetWidth || 0;
+                const h = v.offsetHeight || 0;
+                if (v.muted && w > 0 && h > 0 && (w * h) < 120000 && (w <= 360 || h <= 280)) return true;
+                for (let n = v, depth = 0; n && depth < 8; n = n.parentElement, depth++) {
+                    const cls = ((typeof n.className === 'string' ? n.className : '') + ' ' + (n.id || '')).toLowerCase();
+                    if (/\\b(?:thumb|related|preview|teaser|promo|banner|ad|exo)\\b|root--/.test(cls)) return true;
+                }
+                return false;
+            };
+            const vids = Array.from(document.querySelectorAll('video')).filter(v => v.readyState >= 1 && !isIgnored(v));
             if (!vids.length) return false;
             const main = vids.sort((a, b) => (b.offsetWidth * b.offsetHeight) - (a.offsetWidth * a.offsetHeight))[0];
             try { await main.play(); } catch (e) {}
@@ -752,38 +806,67 @@ async def _media_session_play_and_fullscreen(page) -> bool:
 
 async def _request_fullscreen_main_video(page) -> None:
     logger.info("[Agent] Requesting fullscreen for main video element.")
-    try:
-        result = await page.evaluate('''() => {
-            const vids = Array.from(document.querySelectorAll('video')).filter(v => v.readyState >= 1);
-            if (!vids.length) return { ok: false, reason: 'no-video' };
-            const main = vids.sort((a, b) => (b.offsetWidth * b.offsetHeight) - (a.offsetWidth * a.offsetHeight))[0];
-            if (!document.fullscreenElement && (main.requestFullscreen || main.webkitRequestFullscreen)) {
-                (main.requestFullscreen || main.webkitRequestFullscreen).call(main);
-                return { ok: true, reason: 'requested' };
-            }
-            return { ok: true, reason: document.fullscreenElement ? 'already-fullscreen' : 'unsupported' };
-        }''')
-        logger.info(f"[Agent] Fullscreen request result: {result}")
-    except Exception as exc:
-        logger.info(f"[Agent] Fullscreen request failed: {exc}")
+    for frame in [page, *getattr(page, "frames", [])[1:]]:
+        frame_url = getattr(frame, "url", "") or ""
+        if frame is not page and (frame_url.startswith("about:") or is_ad_frame_url(frame_url)):
+            continue
+        try:
+            result = await frame.evaluate('''() => {
+                const vids = Array.from(document.querySelectorAll('video')).filter(v => v.readyState >= 1);
+                if (!vids.length) return { ok: false, reason: 'no-video' };
+                const main = vids.sort((a, b) => (b.offsetWidth * b.offsetHeight) - (a.offsetWidth * a.offsetHeight))[0];
+                if (typeof window.jwplayer === 'function') {
+                    try { window.jwplayer().setFullscreen(true); } catch (_) {}
+                }
+                const target = main.closest('.jwplayer, .video-js, .plyr, [class*="player"]') || main;
+                if (!document.fullscreenElement && (target.requestFullscreen || target.webkitRequestFullscreen)) {
+                    (target.requestFullscreen || target.webkitRequestFullscreen).call(target);
+                    return { ok: true, reason: 'requested' };
+                }
+                return { ok: true, reason: document.fullscreenElement ? 'already-fullscreen' : 'unsupported' };
+            }''')
+            if result and result.get("ok"):
+                logger.info(f"[Agent] Fullscreen request result: {result}")
+                return
+        except Exception:
+            continue
+    logger.info("[Agent] Fullscreen request result: {'ok': False, 'reason': 'no-video'}")
 
 
-async def _agentic_interact(page, llm_manager, max_attempts: int = 6) -> bool:
+async def _agentic_interact(
+    page,
+    llm_manager,
+    max_attempts: int = 6,
+    extract_only: bool = False,
+) -> bool:
     """
-    Agentic playback loop backed by PlaybackGraph (State Graph / FSM architecture).
-    Coordinates pre-pass unblocking, fast heuristic triggers, LLM vision guidance,
-    click-jacking popup recovery, and fullscreen confirmation with page-refresh resilience.
+    Vision-guided playback/mount loop backed by PlaybackGraph (FSM).
+    Observes the current browser screenshot and live DOM/frame state via the vision
+    model so each step picks the right action (`dom_click`, `click`, `wait`,
+    `scroll`, `done`, `abort`).
+
+    When `extract_only=True` (Fast Pass), mounting a non-ad <video src="http...">
+    counts as success without forcing fullscreen playback.
     """
     if not llm_manager:
         return False
+
+    async def _direct_play_without_pixel_guess(target_page, max_click_retries: int = 3) -> bool:
+        # Leave coordinate pixel guessing to the vision model rather than clicking blind centers.
+        return await _try_direct_play(target_page, max_click_retries=max_click_retries, allow_pixel_fallback=False)
+
+    async def _fast_pass_ready(target_page) -> bool:
+        return await _is_playing(target_page) or await _has_non_ad_video(target_page)
 
     graph = PlaybackGraph(
         is_playing_fn=_is_playing,
         pre_pass_fn=_pre_pass_unblock,
         force_play_js_fn=_force_play_js,
-        try_direct_play_fn=_try_direct_play,
+        try_direct_play_fn=_direct_play_without_pixel_guess,
         media_session_fn=_media_session_play_and_fullscreen,
         request_fullscreen_fn=_request_fullscreen_main_video,
+        goal_reached_fn=_fast_pass_ready if extract_only else None,
+        skip_fullscreen=extract_only,
     )
     state = PlaybackState(page=page, llm_manager=llm_manager, max_attempts=max_attempts)
     return await graph.run(state)
@@ -831,3 +914,131 @@ async def _set_quality(page, settings_selector: str | None, quality_selector: st
         logger.debug("Quality adjustment finished.")
     except Exception as e:
         logger.debug(f"Quality adjustment (optional) failed: {e}")
+
+
+_FACADE_TRIGGER_SELECTORS = (
+    "#player-wrapper .play-button",
+    "#player-wrapper [class*='play-btn']",
+    ".wp-btn-iframe__shortcode",
+    "#overlay_layer",
+    ".playbutton",
+    ".play-button",
+    ".box-server .srv[data-link]",
+)
+
+_VIDEO_SRCS_JS = """() => Array.from(document.querySelectorAll('video'))
+    .filter(v => !!(v.currentSrc || v.src))
+    .map(v => {
+        let cls = '';
+        for (let n = v, d = 0; n && d < 6; n = n.parentElement, d++) {
+            cls += ' ' + (typeof n.className === 'string' ? n.className : '') + ' ' + (n.id || '');
+        }
+        const w = v.offsetWidth || 0;
+        const h = v.offsetHeight || 0;
+        return {
+            src: v.currentSrc || v.src || '',
+            muted: !!v.muted,
+            w,
+            h,
+            area: Math.round(w * h),
+            container: cls.trim(),
+        };
+    })"""
+
+_DOM_CLICK_FACADE_JS = """({ selectors, skip }) => {
+    const skipped = new Set(skip || []);
+    for (const sel of selectors) {
+        if (skipped.has(sel)) continue;
+        const el = document.querySelector(sel);
+        if (!el) continue;
+        const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 0, height: 0 };
+        if (el.offsetParent === null && rect.width <= 0 && rect.height <= 0) continue;
+        el.click();
+        return sel;
+    }
+    return null;
+}"""
+
+
+def _iter_frames(page) -> list:
+    """Newest child frames first, followed by the top-level page."""
+    frames = list(getattr(page, "frames", []) or [])
+    children = [f for f in frames if f is not page]
+    return [*reversed(children), page]
+
+
+async def _has_non_ad_video(page) -> bool:
+    """True when any non-ad frame holds a real <video> with an active media source."""
+    for target in _iter_frames(page):
+        frame_url = getattr(target, "url", "") or ""
+        if is_ad_frame_url(frame_url):
+            continue
+        try:
+            srcs = await target.evaluate(_VIDEO_SRCS_JS)
+        except Exception:
+            continue
+        for item in srcs or ():
+            if isinstance(item, str):
+                if not is_ad_video_entry(frame_url, item):
+                    return True
+            elif isinstance(item, dict):
+                src = item.get("src") or ""
+                if src and not is_ad_video_entry(
+                    frame_url,
+                    src,
+                    muted=bool(item.get("muted", False)),
+                    area=int(item.get("area") or 0),
+                    width=int(item.get("w") or 0),
+                    height=int(item.get("h") or 0),
+                    container=str(item.get("container") or ""),
+                ):
+                    return True
+    return False
+
+
+async def _wait_for_frame_or_video(page, prev_frame_count: int, timeout_s: float) -> bool:
+    """Poll until a DOM click spawns a child frame or activates a non-ad <video>."""
+    deadline = asyncio.get_running_loop().time() + timeout_s
+    while asyncio.get_running_loop().time() < deadline:
+        if len(getattr(page, "frames", []) or []) > prev_frame_count or await _has_non_ad_video(page):
+            return True
+        await asyncio.sleep(0.25)
+    return False
+
+
+async def activate_player_facades(page, wait_timeout_s: float = 5.0, max_hops: int = 2) -> int:
+    """
+    Mount lazy JS click-facade players via direct DOM `.click()`.
+
+    Sites such as WordPress tube themes and two-stage click gateways wrap overlays
+    in pointer-level ad hijacks that navigate away on coordinate clicks. Direct DOM
+    `.click()` runs the player mount callback cleanly without tripping hit-test ads,
+    then waits for the newly injected iframe or nested frame's <video> to populate.
+    """
+    clicks = 0
+    clicked_per_frame: dict[int, set[str]] = {}
+    for _ in range(max_hops):
+        if await _has_non_ad_video(page):
+            break
+        prev_frames = len(getattr(page, "frames", []) or [])
+        matched_sel = None
+        for target in _iter_frames(page):
+            frame_key = id(target)
+            skip = clicked_per_frame.setdefault(frame_key, set())
+            try:
+                matched_sel = await target.evaluate(
+                    _DOM_CLICK_FACADE_JS,
+                    {"selectors": list(_FACADE_TRIGGER_SELECTORS), "skip": sorted(skip)},
+                )
+            except Exception:
+                matched_sel = None
+            if matched_sel:
+                skip.add(matched_sel)
+                clicks += 1
+                logger.info(f"Facade click triggered via DOM click: {matched_sel}")
+                break
+        if not matched_sel:
+            break
+        await _wait_for_frame_or_video(page, prev_frames, wait_timeout_s)
+        await asyncio.sleep(1.0)
+    return clicks

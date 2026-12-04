@@ -82,13 +82,19 @@ class OllamaProvider(LLMProvider):
         self,
         model_name: str,
         host: str,
+        num_ctx: int = 16384,
     ):
         self.model_name = model_name
         self.host = host.rstrip("/")
+        self.num_ctx = max(4096, int(num_ctx))
 
     async def _post(self, payload: dict) -> dict:
+        from urllib.parse import urlparse
+
         url = f"{self.host}/api/chat"
-        async with httpx.AsyncClient(timeout=180) as client:
+        host_name = (urlparse(self.host).hostname or "").lower()
+        is_local = host_name in {"127.0.0.1", "localhost", "::1"}
+        async with httpx.AsyncClient(timeout=180, trust_env=not is_local) as client:
             res = await client.post(url, json=payload)
             try:
                 res.raise_for_status()
@@ -126,7 +132,7 @@ class OllamaProvider(LLMProvider):
             # Thinking models think by default, which costs many seconds per
             # call; non-thinking models ignore this flag.
             "think": think,
-            "options": {"temperature": 0},
+            "options": {"temperature": 0, "num_ctx": self.num_ctx},
         }
         logger.info(f"Ollama call_text → model={self.model_name}")
         data = await self._post(payload)
@@ -145,7 +151,7 @@ class OllamaProvider(LLMProvider):
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
             "think": False,  # translation gains nothing from reasoning
-            "options": {"temperature": 0.1},
+            "options": {"temperature": 0.1, "num_ctx": self.num_ctx},
         }
         logger.info(f"Ollama call_translate_text → model={self.model_name}")
         data = await self._post(payload)
@@ -167,7 +173,7 @@ class OllamaProvider(LLMProvider):
             "stream": False,
             "format": "json",
             "think": think,
-            "options": {"temperature": 0},
+            "options": {"temperature": 0, "num_ctx": self.num_ctx},
         }
         logger.info(f"Ollama call_vision → model={self.model_name}")
         data = await self._post(payload)

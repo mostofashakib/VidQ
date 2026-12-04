@@ -137,8 +137,39 @@ export async function extractVideo(token: string, url: string, signal?: AbortSig
   return res.data;
 }
 
+export interface QueueJobPayload {
+  job_id: string;
+  url: string;
+  title?: string | null;
+  status: string;
+  queue_position?: number;
+  phase?: string | null;
+  recording_started_at?: number | null;
+  download_progress?: number | null;
+  recording_duration?: number | null;
+  resumable?: boolean;
+  recorded_seconds?: number;
+  last_media_time_s?: number;
+  checkpoint_segments?: number;
+  error?: string | null;
+}
+
+export async function listQueueJobs(token: string): Promise<QueueJobPayload[]> {
+  const res = await axios.get(`${API_URL}/queue`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return res.data;
+}
+
 export async function getQueueStatus(token: string, jobId: string) {
   const res = await axios.get(`${API_URL}/queue/${jobId}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return res.data;
+}
+
+export async function resumeQueueJob(token: string, jobId: string): Promise<QueueJobPayload> {
+  const res = await axios.post(`${API_URL}/queue/${jobId}/resume`, {}, {
     headers: { Authorization: `Bearer ${token}` },
   });
   return res.data;

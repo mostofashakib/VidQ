@@ -20,7 +20,7 @@ export interface DownloadJob {
   localId: string;
   url: string;
   title?: string;
-  status: "extracting" | "adding" | "queued" | "processing" | "done" | "failed" | "cancelled";
+  status: "extracting" | "adding" | "queued" | "processing" | "interrupted" | "done" | "failed" | "cancelled";
   message: string;
   jobId?: string;
   queuePosition?: number;
@@ -29,6 +29,8 @@ export interface DownloadJob {
   recordingStartedAt?: number;
   downloadProgress?: number;
   recordingDuration?: number;
+  resumable?: boolean;
+  recordedSeconds?: number;
   errorDetail?: string;
 }
 
@@ -132,6 +134,10 @@ function serializeDownload(d: DownloadJob) {
     status: d.status,
     message: d.message,
     phase: d.phase,
+    resumable: d.resumable,
+    recordedSeconds: d.recordedSeconds,
+    downloadProgress: d.downloadProgress,
+    recordingDuration: d.recordingDuration,
   };
 }
 

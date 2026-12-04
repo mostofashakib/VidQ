@@ -15,6 +15,7 @@ from app.routers.enhance import router as enhance_router
 from app.routers.search import router as search_router
 from app.config import get_settings
 from app.services.enhance_worker import reconcile_checkpoints_on_startup
+from app.services.queue import video_queue
 
 configure_logging()
 
@@ -22,6 +23,7 @@ configure_logging()
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     reconcile_checkpoints_on_startup()
+    video_queue.reconcile_checkpoints_on_startup()
     yield
 
 

@@ -17,7 +17,7 @@ DROPPED_ATTRS = ["style", "onclick", "onload", "data-tracking"]
 INTERACTIVE_ATTRS = frozenset({
     "class", "id", "role", "aria-label", "aria-hidden",
     "type", "name", "value", "href", "src", "data-src",
-    "data-video-id", "tabindex", "title",
+    "data-video-id", "data-localize", "data-link", "tabindex", "title",
 })
 _NON_INTERACTIVE_TAGS = ["script", "style", "noscript", "img", "picture",
                          "audio", "canvas", "svg", "meta", "link", "head"]

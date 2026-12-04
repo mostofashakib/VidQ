@@ -22,6 +22,8 @@ import {
   cancelEnhanceJob,
   cancelTranslateJob,
   getQueueStatus,
+  listQueueJobs,
+  resumeQueueJob,
   type EnhanceStrategy,
 } from "./api";
 import { Button } from "@/components/ui/button";
@@ -33,6 +35,8 @@ import {
   QUEUE_TERMINAL_STATUSES,
   queueResultVideo,
   phaseMessage,
+  downloadCheckpointMessage,
+  mergeServerQueueJobs,
   mergeServerEnhanceJobs,
 } from "@/components/home/video-helpers";
 import { AddVideoForm } from "@/components/home/AddVideoForm";
@@ -356,12 +360,21 @@ export default function HomePage() {
                     ? {
                         ...d,
                         status: data.status,
+                        resumable: Boolean(data.resumable),
+                        recordedSeconds:
+                          typeof data.recorded_seconds === "number"
+                            ? data.recorded_seconds
+                            : d.recordedSeconds,
                         message:
                           isDone
                             ? "Video ready!"
                             : data.status === "cancelled"
                             ? "Cancelled"
-                            : "Recording failed",
+                            : downloadCheckpointMessage({
+                                status: data.status,
+                                recordedSeconds: data.recorded_seconds,
+                                error: data.error,
+                              }),
                         errorDetail: data.status === "failed" ? data.error : undefined,
                       }
                     : d
@@ -499,8 +512,39 @@ export default function HomePage() {
         setEnhanceJobs((prev) => mergeServerEnhanceJobs(prev, serverJobs));
       })
       .catch(() => {});
+    listQueueJobs(token)
+      .then((serverQueue) => {
+        setDownloads((prev) => mergeServerQueueJobs(prev, serverQueue));
+      })
+      .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
+
+  const handleResumeDownload = useCallback(
+    async (dl: DownloadJob) => {
+      if (!token || !dl.jobId) return;
+      try {
+        const data = await resumeQueueJob(token, dl.jobId);
+        setDownloads((prev) =>
+          prev.map((d) =>
+            d.localId === dl.localId
+              ? {
+                  ...d,
+                  status: (data.status as DownloadJob["status"]) || "queued",
+                  message: "Resuming from checkpoint…",
+                  errorDetail: undefined,
+                  recordedSeconds: data.recorded_seconds ?? d.recordedSeconds,
+                }
+              : d
+          )
+        );
+      } catch (e: unknown) {
+        const msg = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+        setError(msg || (e instanceof Error ? e.message : "Failed to resume download"));
+      }
+    },
+    [setDownloads, token]
+  );
 
   // Infinite scroll
   useEffect(() => {
@@ -685,6 +729,7 @@ export default function HomePage() {
             if (dl.jobId && token) void cancelJob(token, dl.jobId);
             setDownloads((prev) => prev.filter((d) => d.localId !== dl.localId));
           }}
+          onResumeDownload={(dl) => void handleResumeDownload(dl)}
           onCancelTranslate={(localId) => cancelLocalTranslateJob(localId, cancelTranslateJob)}
           onCancelEnhance={(localId) => cancelLocalEnhanceJob(localId, cancelEnhanceJob)}
           onResumeEnhance={(localId) => void handleResumeEnhance(localId)}

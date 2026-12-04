@@ -8,15 +8,22 @@ import re
 import threading
 import uuid
 from collections.abc import Callable
+from types import SimpleNamespace
 from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 from playwright.async_api import async_playwright
 
 from app.config import get_settings
+from app.services.checkpoint_store import (
+    remove_checkpoint,
+    update_checkpoint_manifest,
+    valid_recording_segments,
+)
 from app.services.scraper.html import player_html
 from app.services.scraper.media import (
     _is_ad_video_url,
+    is_ad_frame_url,
     _is_forbidden,
     _get_main_playing_video_url,
     _detect_direct_video_embed,
@@ -25,12 +32,13 @@ from app.services.scraper.media import (
     _download_video_direct,
     _ffmpeg_cookies,
     probe_remote_duration,
-    _convert_to_mp4,
     browser_referer,
     _probe_file_duration,
 )
 from app.services.scraper.playback import (
     HEADLESS_OPTIONS,
+    activate_player_facades,
+    _has_non_ad_video,
     _safe_goto,
     _interruptible_sleep,
     _get_main_video_selector,
@@ -49,6 +57,7 @@ from app.services.scraper.playback import (
 )
 from app.services.scraper.computer_use import ComputerUse
 from app.services.scraper.candidates import (
+    MIN_FULL_VIDEO_SECONDS,
     VIDEO_ELEMENTS_JS,
     Candidate,
     PageVideoFacts,
@@ -66,6 +75,23 @@ from app.services.scraper.candidates import (
 from app.services.scraper.browser_adapter import launch_browser
 from app.services.scraper.player_config import api_media_urls, find_player_streams, is_api_answer
 from app.services.scraper.media_sources import MediaSources
+from app.services.scraper.cdp_recorder import record_with_cdp_screencast
+from app.services.scraper.recorder_watch import (
+    download_mediarecorder_to_mp4,
+    pick_recording_target_frame,
+    wait_through_preroll_ad,
+    watch_mediarecorder,
+)
+from app.services.scraper.recording_checkpoint import (
+    DEFAULT_RECORD_SEGMENT_SECONDS,
+    compute_recording_checkpoint_key,
+    finalize_recording_segments,
+    prepare_recording_checkpoint,
+    resolve_recording_cap,
+    seek_video_to_checkpoint,
+    should_enable_recording_checkpoint,
+)
+from app.services.checkpoint_store import checkpoint_dir_for
 from app.services.prompts import Prompts
 
 logger = logging.getLogger("VideoScraper")
@@ -73,7 +99,7 @@ logger = logging.getLogger("VideoScraper")
 _settings = get_settings()
 
 _RECORD_DURATION_PAD_SECONDS = 2
-_MAX_PLAYER_STREAMS = 4  # player-config streams tried before the browser
+_MAX_PLAYER_STREAMS = 6  # player-config streams tried before the browser
 _MAX_CANDIDATES = 8  # media URLs probed per page
 _MAX_API_BODY_BYTES = 1_000_000  # player API answers are small; skip anything larger
 
@@ -115,6 +141,36 @@ async def _vet_media_urls(
     for skipped_url, reason in vetting.skipped:
         logger.info(f"Skipping trailer or preview ({reason}): {skipped_url[:80]}")
     return rejected, to_try, vetting
+
+
+async def _relaunch_offscreen_patchright(
+    playwright_instance,
+    settings,
+    browser,
+    user_agent: str,
+) -> tuple | None:
+    """Retry with off-screen Chrome when headless Patchright fails Cloudflare."""
+    if browser.provider_name != "patchright" or not getattr(settings, "browser_headless", True):
+        return None
+    offscreen_settings = SimpleNamespace(
+        browser_provider="patchright",
+        browser_headless=False,
+        agent_browser_command=getattr(settings, "agent_browser_command", "agent-browser"),
+    )
+    try:
+        new_browser = await launch_browser(
+            playwright_instance, offscreen_settings, user_agent, HEADLESS_OPTIONS
+        )
+    except Exception as exc:
+        logger.debug(f"Off-screen Patchright relaunch unavailable: {exc}")
+        return None
+    if new_browser.provider_name != "patchright":
+        await new_browser.close()
+        return None
+    await browser.close()
+    native_ua = await new_browser.native_user_agent()
+    logger.info("Fast Pass: switched to off-screen Patchright Chrome after headless CF challenge.")
+    return new_browser, native_ua
 
 
 async def _open_context(browser, **kwargs):
@@ -198,11 +254,17 @@ async def run_extraction(
     url: str,
     user_agent: str,
     llm_manager=None,
-    max_record_seconds: int = 10800,
+    max_record_seconds: int | None = None,
     cancel_event: threading.Event | None = None,
     phase_callback=None,
     progress_callback=None,
     referer: str | None = None,
+    job_id: str | None = None,
+    category: str = "",
+    title_hint: str | None = None,
+    thumbnail_hint: str | None = None,
+    checkpoint_callback=None,
+    segment_seconds: int = DEFAULT_RECORD_SEGMENT_SECONDS,
 ) -> tuple[str, str, list[str], str, str]:
     """
     Async Playwright scraping pipeline.
@@ -216,9 +278,8 @@ async def run_extraction(
     network_video_urls: list[str] = []
     temp_video_url: str | None = None
     dom_video_duration: float | None = None
-    # The length the page states (metadata or LLM). Unlike the DOM duration,
-    # it cannot come from a trailer playing in the player.
     declared_video_duration: float | None = None
+    _heavy_persist_fn: Callable[[str, str | None], None] | None = None
 
     storage = _settings.temp_storage_dir
     os.makedirs(storage, exist_ok=True)
@@ -228,8 +289,14 @@ async def run_extraction(
     # ── Embedded-video fast-path (no Playwright, no LLM) ──
     embed_result = await _detect_direct_video_embed(url, user_agent)
     if embed_result:
+        if phase_callback:
+            phase_callback("fast_pass")
         embedded_src, embed_html = embed_result
-        dl_url = await _download_embed_video(embedded_src, referer=browser_referer(referer or url, embedded_src))
+        dl_url = await _download_embed_video(
+            embedded_src,
+            referer=browser_referer(referer or url, embedded_src),
+            progress_callback=progress_callback,
+        )
         if dl_url:
             logger.info("Embedded fast-path succeeded — skipping Playwright and LLM.")
             embed_soup = BeautifulSoup(embed_html, "html.parser")
@@ -249,7 +316,9 @@ async def run_extraction(
     # extractors that know how to decode obfuscated player JS, refresh HLS tokens,
     # and handle cookie-based auth.  For unsupported sites yt-dlp fails within a
     # few seconds with "Unsupported URL", so this adds minimal latency.
-    ytdlp_pre = await _try_ytdlp_on_page(url, user_agent, timeout_s=90)
+    ytdlp_pre = await _try_ytdlp_on_page(
+        url, user_agent, timeout_s=90, progress_callback=progress_callback
+    )
     if ytdlp_pre:
         logger.info("yt-dlp page fast-path succeeded — skipping Playwright.")
         return "", "", [url], "", ytdlp_pre
@@ -267,14 +336,21 @@ async def run_extraction(
         return browser_referer(player_pages[media_url], media_url)
 
     if player_pages:
+        if phase_callback:
+            phase_callback("fast_pass")
         _, _, vetting = await _vet_media_urls(
             list(player_pages), [], player.facts, player.facts.duration,
             lambda u: probe_remote_duration(u, player_referer(u), user_agent),
         )
         for candidate in vetting.kept[:_MAX_PLAYER_STREAMS]:
             logger.info(f"Player config stream from {player_pages[candidate.url][:80]}: {candidate.url[:100]}")
+            if progress_callback:
+                progress_callback(0)
             dl_url = await _download_embed_video(
-                candidate.url, referer=player_referer(candidate.url), user_agent=user_agent
+                candidate.url,
+                referer=player_referer(candidate.url),
+                user_agent=user_agent,
+                progress_callback=progress_callback,
             )
             if not dl_url:
                 continue
@@ -299,6 +375,8 @@ async def run_extraction(
     proxy_pool = _settings.proxy_urls  # may be empty list
 
     try:
+        if cancel_event and cancel_event.is_set():
+            raise asyncio.CancelledError("Job cancelled")
         async with async_playwright() as p:
             logger.debug(
                 "Launching browser through the configured adapter (%s)",
@@ -341,6 +419,9 @@ async def run_extraction(
 
             def handle_request(request):
                 r_url = request.url
+                doc_url = _document_url(request)
+                if doc_url and is_ad_frame_url(doc_url):
+                    return
                 # Use path-only matching so query-string tokens don't break extension checks
                 # e.g. https://cdn.example.com/video.m3u8?token=abc  →  path ends in .m3u8
                 r_path = urlparse(r_url).path.lower()
@@ -354,25 +435,26 @@ async def run_extraction(
                         is_fragment = True
                     if not is_fragment:
                         logger.debug(f"Network intercept: {r_url}")
-                        seen_media.add(r_url, _document_url(request))
+                        seen_media.add(r_url, doc_url)
 
             def handle_response(response):
                 # Catch video URLs by content-type — covers HLS manifests and direct
                 # video files that don't have a standard extension in their path.
                 try:
                     r_url = response.url
-                    if _is_ad_video_url(r_url) or r_url.startswith("blob:"):
+                    doc_url = _document_url(response.request)
+                    if _is_ad_video_url(r_url) or r_url.startswith("blob:") or (doc_url and is_ad_frame_url(doc_url)):
                         return
                     ct = (response.headers.get("content-type") or "").lower().split(";")[0].strip()
                     if ct in ("application/x-mpegurl", "application/vnd.apple.mpegurl",
                               "application/dash+xml"):
                         logger.debug(f"Manifest (content-type={ct}): {r_url[:80]}")
-                        seen_media.add(r_url, _document_url(response.request))
+                        seen_media.add(r_url, doc_url)
                     elif ct.startswith("video/"):
                         cl = int(response.headers.get("content-length") or 0)
                         if cl > 100_000:
                             logger.debug(f"Video response ({ct}, {cl // 1024}KB): {r_url[:80]}")
-                            seen_media.add(r_url, _document_url(response.request))
+                            seen_media.add(r_url, doc_url)
                 except Exception:
                     pass
 
@@ -380,6 +462,9 @@ async def run_extraction(
                 # Players that fetch their source from an API name the stream in
                 # the answer, whether or not playback ever starts.
                 try:
+                    doc_url = _document_url(response.request)
+                    if doc_url and is_ad_frame_url(doc_url):
+                        return
                     content_type = (response.headers.get("content-type") or "").split(";")[0].strip()
                     if not is_api_answer(response.request.resource_type, content_type):
                         return
@@ -392,12 +477,17 @@ async def run_extraction(
                 if len(body) > _MAX_API_BODY_BYTES:
                     return
                 for api_url in api_media_urls(response.request.resource_type, content_type, body, response.url):
+                    if _is_ad_video_url(api_url) or is_ad_frame_url(response.url):
+                        continue
                     logger.info(f"Player API named a stream: {api_url[:100]}")
-                    seen_media.add(api_url, _document_url(response.request))
+                    seen_media.add(api_url, doc_url)
 
-            page.on("request", handle_request)
-            page.on("response", handle_response)
-            page.on("response", handle_api_response)
+            def _attach_listeners(target_page):
+                target_page.on("request", handle_request)
+                target_page.on("response", handle_response)
+                target_page.on("response", handle_api_response)
+
+            _attach_listeners(page)
 
             logger.debug("Navigating (Fast Pass)…")
             await _safe_goto(page, url)
@@ -431,13 +521,33 @@ async def run_extraction(
                         "viewport": {"width": 1920, "height": 1080},
                     },
                 )
-                page.on("request", handle_request)
-                page.on("response", handle_response)
-                page.on("response", handle_api_response)
+                _attach_listeners(page)
                 await asyncio.sleep(random.uniform(1.5, 2.5))
 
                 # 3. Run click-based bypass steps (auto-wait → DOM click → LLM → heuristics)
                 cf_ok = await _bypass_cloudflare(page, llm_manager)
+                if not cf_ok:
+                    upgraded = await _relaunch_offscreen_patchright(p, _settings, browser, user_agent)
+                    if upgraded:
+                        try:
+                            await context.close()
+                        except Exception:
+                            pass
+                        browser, user_agent = upgraded
+                        context = await _open_context(
+                            browser,
+                            user_agent=user_agent,
+                            timezone_id="America/New_York",
+                            viewport={"width": 1920, "height": 1080},
+                        )
+                        page = await context.new_page()
+                        _attach_listeners(page)
+                        await _safe_goto(page, url)
+                        await asyncio.sleep(random.uniform(1.5, 2.5))
+                        cf_ok = (
+                            not await _is_cloudflare_challenge(page)
+                            or await _bypass_cloudflare(page, llm_manager)
+                        )
                 if not cf_ok:
                     logger.warning("Fast Pass: CF challenge persists after rotate + bypass — continuing anyway.")
                 await asyncio.sleep(random.uniform(1.0, 2.0))
@@ -499,20 +609,26 @@ async def run_extraction(
             if direct_video_url_llm:
                 seen_media.add(direct_video_url_llm)
 
-            # ── Try to trigger playback (agentic if LLM available) ──
+            # ── Unwrap lazy DOM facades safely, then run vision-guided playback ──
             if llm_manager:
-                if await _is_playing(page):
-                    logger.info("Fast Pass: video auto-playing — skipping agentic interact.")
+                if not await _is_playing(page) and not await _has_non_ad_video(page):
+                    await activate_player_facades(page)
+                if await _is_playing(page) or await _has_non_ad_video(page):
+                    logger.info("Fast Pass: media already active — skipping agentic interact.")
                 else:
-                    await _agentic_interact(page, llm_manager, max_attempts=5)
+                    await _agentic_interact(
+                        page, llm_manager, max_attempts=5, extract_only=True
+                    )
                 # Give the player time to request the video stream after clicking play.
                 # HLS/DASH manifests triggered by the click will appear in network_urls
                 # only if we wait for the XHR to complete before reading seen_media.
                 await asyncio.sleep(3.0)
             else:
-                for sel in [play_selector, 'button[aria-label*="play" i]', '.vjs-big-play-button', 'video']:
-                    if sel and await _try_click(page, sel):
-                        break
+                await activate_player_facades(page)
+                if not await _is_playing(page):
+                    for sel in [play_selector, 'button[aria-label*="play" i]', '.vjs-big-play-button', 'video']:
+                        if sel and await _try_click(page, sel):
+                            break
                 await asyncio.sleep(3.0)
 
             # ── Read every DOM <video> with the evidence used to spot ads ──
@@ -528,7 +644,9 @@ async def run_extraction(
                     if main.src.startswith("http"):
                         main_dom_url = main.src
                         logger.info(f"Main video DOM src (largest non-ad): {main_dom_url[:100]}")
-                    if main.duration and main.duration > 0:
+                    if main.duration and main.duration >= MIN_FULL_VIDEO_SECONDS and (
+                        not declared_video_duration or main.duration >= declared_video_duration * 0.5
+                    ):
                         dom_video_duration = float(main.duration)
                         logger.info(f"DOM video duration: {dom_video_duration:.1f}s")
             except Exception as e:
@@ -591,6 +709,8 @@ async def run_extraction(
                 logger.info(f"Trying candidate (score {candidate.score}: {evidence}): {cand_url[:100]}")
                 # The page's stated length beats the player's, which may be an ad.
                 expected_length = declared_video_duration or dom_video_duration
+                if progress_callback:
+                    progress_callback(0)
                 dl_url = await _download_video_direct(
                     cand_url, seen_media.referer(cand_url), user_agent,
                     total_duration_s=expected_length,
@@ -626,13 +746,25 @@ async def run_extraction(
                 # re-fetches the page and gets fresh tokens — try it on the original
                 # page URL before committing to the slow MediaRecorder heavy pass.
                 logger.info("Fast Pass: trying yt-dlp on original page URL as fallback…")
-                ytdlp_fallback = await _try_ytdlp_on_page(url, user_agent, timeout_s=90)
+                ytdlp_fallback = await _try_ytdlp_on_page(
+                    url,
+                    user_agent,
+                    timeout_s=90,
+                    total_duration_s=declared_video_duration or dom_video_duration,
+                    progress_callback=progress_callback,
+                )
                 if ytdlp_fallback:
                     logger.info("yt-dlp fallback succeeded — skipping Heavy Pass.")
                     temp_video_url = ytdlp_fallback
                     network_video_urls = [url]
                 else:
                     logger.info("yt-dlp fallback: no result — proceeding to Heavy Pass.")
+
+            if temp_video_url:
+                try:
+                    remove_checkpoint(checkpoint_dir_for(storage, compute_recording_checkpoint_key(url)))
+                except Exception:
+                    pass
 
             # Persist cookies/localStorage for future sessions
             try:
@@ -643,18 +775,15 @@ async def run_extraction(
 
             await context.close()
 
-            # ── Compute recording cap ──
-            if dom_video_duration:
-                actual_record_seconds = min(
-                    math.ceil(dom_video_duration + _RECORD_DURATION_PAD_SECONDS),
-                    max_record_seconds,
-                )
-            else:
-                actual_record_seconds = max_record_seconds
-            logger.info(f"Recording cap: {actual_record_seconds}s")
+            # ── Compute initial recording cap (None = unlimited unless duration or override set) ──
+            actual_record_seconds = resolve_recording_cap(
+                dom_video_duration, max_record_seconds, pad_s=_RECORD_DURATION_PAD_SECONDS
+            )
+            cap_desc = f"{actual_record_seconds}s" if actual_record_seconds is not None else "unlimited"
+            logger.info(f"Recording cap: {cap_desc}")
 
             # ─────────────────────────────────────────
-            # HEAVY PASS  (MediaRecorder blob fallback)
+            # HEAVY PASS  (MediaRecorder / Screencast fallback with checkpoints)
             # ─────────────────────────────────────────
             if not network_video_urls:
                 if cancel_event and cancel_event.is_set():
@@ -662,7 +791,62 @@ async def run_extraction(
                     await browser.close()
                     raise asyncio.CancelledError("Job cancelled")
 
-                logger.warning(f"Starting MediaRecorder Heavy Pass ({actual_record_seconds}s)…")
+                ttl_seconds = _settings.enhance_checkpoint_ttl_seconds
+                use_checkpoint = should_enable_recording_checkpoint(dom_video_duration, segment_seconds)
+                if use_checkpoint:
+                    ckpt_dir, ckpt_manifest, resumed_ckpt = prepare_recording_checkpoint(
+                        temp_storage_dir=storage,
+                        url=url,
+                        job_id=job_id or uuid.uuid4().hex,
+                        ttl_seconds=ttl_seconds,
+                        category=category,
+                        referer=referer,
+                        title_hint=title_hint,
+                        thumbnail_hint=thumbnail_hint,
+                    )
+                else:
+                    ckpt_dir, ckpt_manifest, resumed_ckpt = None, None, False
+                    try:
+                        remove_checkpoint(checkpoint_dir_for(storage, compute_recording_checkpoint_key(url)))
+                    except Exception:
+                        pass
+                    logger.info(
+                        f"[Checkpoint] Video duration {dom_video_duration:.0f}s <= {segment_seconds}s — skipping checkpoints."
+                    )
+
+                resume_offset_s = float(ckpt_manifest.get("last_media_time_s") or 0.0) if (resumed_ckpt and ckpt_manifest) else 0.0
+                base_recorded_s = float(ckpt_manifest.get("recorded_seconds") or 0.0) if (resumed_ckpt and ckpt_manifest) else 0.0
+                if resumed_ckpt and ckpt_manifest:
+                    if not dom_video_duration and ckpt_manifest.get("duration_s"):
+                        dom_video_duration = float(ckpt_manifest["duration_s"])
+                    logger.info(
+                        f"[Checkpoint] Resuming {url} from ct={resume_offset_s:.1f}s "
+                        f"({len(ckpt_manifest.get('segments') or [])} saved segments, "
+                        f"{base_recorded_s:.1f}s recorded)."
+                    )
+                if checkpoint_callback and ckpt_manifest is not None:
+                    checkpoint_callback(ckpt_manifest)
+
+                def _persist_incomplete_checkpoint(status_label: str, err_msg: str | None = None) -> None:
+                    if ckpt_dir is None or ckpt_manifest is None:
+                        return
+                    saved = valid_recording_segments(ckpt_dir, ckpt_manifest.get("segments"))
+                    if saved:
+                        ckpt_manifest["segments"] = saved
+                        update_checkpoint_manifest(
+                            ckpt_dir,
+                            ckpt_manifest,
+                            ttl_seconds=ttl_seconds,
+                            status=status_label,
+                            error=err_msg,
+                        )
+                        if checkpoint_callback:
+                            checkpoint_callback(ckpt_manifest)
+                    else:
+                        remove_checkpoint(ckpt_dir)
+
+                _heavy_persist_fn = _persist_incomplete_checkpoint
+                logger.warning(f"Starting MediaRecorder Heavy Pass ({cap_desc})…")
                 _storage_state_heavy = state_file if os.path.exists(state_file) else None
                 heavy_context = await _open_context(
                     browser,
@@ -716,6 +900,9 @@ async def run_extraction(
                 else:
                     await _human_mouse_wander(heavy_page)
 
+                if not llm_manager:
+                    await activate_player_facades(heavy_page)
+
                 if phase_callback:
                     phase_callback("heavy_pass_waiting")
                 logger.info("Heavy Pass: polling for media readiness (up to 15s)…")
@@ -749,20 +936,22 @@ async def run_extraction(
                         llm_duration = _parse_duration_seconds(heavy_nav_map.get("duration"))
                         if llm_duration:
                             dom_video_duration = llm_duration
-                            duration_cap = min(
-                                math.ceil(dom_video_duration + _RECORD_DURATION_PAD_SECONDS),
-                                max_record_seconds,
+                            duration_cap = resolve_recording_cap(
+                                dom_video_duration, max_record_seconds, pad_s=_RECORD_DURATION_PAD_SECONDS
                             )
-                            if duration_cap < actual_record_seconds:
+                            if duration_cap is not None and (actual_record_seconds is None or duration_cap < actual_record_seconds):
                                 logger.info(
                                     f"Heavy Pass: LLM navigation duration={dom_video_duration:.1f}s; "
-                                    f"updating recording cap from {actual_record_seconds}s to {duration_cap}s."
+                                    f"updating recording cap to {duration_cap}s."
                                 )
                                 actual_record_seconds = duration_cap
                             else:
                                 logger.info(f"Heavy Pass: LLM navigation duration={dom_video_duration:.1f}s")
                     except Exception as e:
                         logger.warning(f"Heavy Pass LLM navigation analysis failed: {e}")
+
+                if not await _is_playing(heavy_page) and not await _has_non_ad_video(heavy_page):
+                    await activate_player_facades(heavy_page)
 
                 if await _is_playing(heavy_page):
                     logger.info("Heavy Pass: video already playing (autoplay) — skipping agentic interact.")
@@ -797,16 +986,20 @@ async def run_extraction(
                 # Streaming platforms embed their player
                 # inside an <iframe>; calling captureStream() must happen inside
                 # that frame's execution context, not the parent page.
-                target_frame = heavy_page
-                for frame in heavy_page.frames[1:]:
-                    try:
-                        if await frame.evaluate("() => document.querySelectorAll('video').length > 0"):
-                            target_frame = frame
-                            logger.info(f"Heavy Pass: video located in iframe — {frame.url[:60]}")
-                            break
-                    except Exception:
-                        pass
+                target_frame = await pick_recording_target_frame(heavy_page)
+                if target_frame is not heavy_page:
+                    logger.info(f"Heavy Pass: video located in iframe — {target_frame.url[:60]}")
                 main_selector = await _get_main_video_selector(target_frame, main_video_selector)
+                prev_target_frame = target_frame
+                target_frame, _ = await wait_through_preroll_ad(
+                    heavy_page, target_frame, main_selector, dom_video_duration, cancel_event
+                )
+                if target_frame is not prev_target_frame:
+                    main_selector = await _get_main_video_selector(target_frame, main_video_selector)
+                effective_resume_s = 0.0
+                if resume_offset_s > 2.0:
+                    achieved_ct = await seek_video_to_checkpoint(target_frame, main_selector, resume_offset_s)
+                    effective_resume_s = achieved_ct if achieved_ct is not None else resume_offset_s
                 logger.debug(f"MediaRecorder target: {'iframe' if target_frame is not heavy_page else 'main'} / {main_selector}")
 
                 try:
@@ -817,25 +1010,56 @@ async def run_extraction(
                     }}''')
                     if target_duration and isinstance(target_duration, (int, float)):
                         target_duration = float(target_duration)
-                        duration_cap = min(
-                            math.ceil(target_duration + _RECORD_DURATION_PAD_SECONDS),
-                            max_record_seconds,
+                        is_full_length = (
+                            target_duration >= dom_video_duration * 0.5
+                            if dom_video_duration
+                            else target_duration >= MIN_FULL_VIDEO_SECONDS or not dom_video_duration
                         )
-                        if duration_cap < actual_record_seconds:
-                            logger.info(
-                                f"[MediaRecorder] Updating recording cap from {actual_record_seconds}s "
-                                f"to {duration_cap}s based on active player duration "
-                                f"({target_duration:.1f}s)."
+                        if is_full_length:
+                            if not dom_video_duration or target_duration > dom_video_duration:
+                                dom_video_duration = target_duration
+                            remaining_target = max(1.0, dom_video_duration - effective_resume_s) if effective_resume_s > 0 else target_duration
+                            duration_cap = resolve_recording_cap(
+                                remaining_target, max_record_seconds, pad_s=_RECORD_DURATION_PAD_SECONDS
                             )
-                            actual_record_seconds = duration_cap
-                            dom_video_duration = target_duration
+                            if duration_cap is not None and (actual_record_seconds is None or duration_cap < actual_record_seconds):
+                                logger.info(
+                                    f"[MediaRecorder] Updating recording cap to {duration_cap}s "
+                                    f"based on remaining player duration ({remaining_target:.1f}s / total {dom_video_duration:.1f}s)."
+                                )
+                                actual_record_seconds = duration_cap
+                            else:
+                                logger.info(
+                                    f"[MediaRecorder] Active player duration detected: "
+                                    f"{target_duration:.1f}s (recording cap remains {actual_record_seconds or 'unlimited'})."
+                                )
                         else:
                             logger.info(
-                                f"[MediaRecorder] Active player duration detected: "
-                                f"{target_duration:.1f}s (recording cap remains {actual_record_seconds}s)."
+                                f"[MediaRecorder] Ignoring short player duration ({target_duration:.1f}s) "
+                                f"because page metadata expects ~{dom_video_duration:.0f}s."
                             )
                 except Exception as duration_err:
                     logger.debug(f"[MediaRecorder] Active player duration check failed: {duration_err}")
+
+                if (
+                    ckpt_dir is not None
+                    and dom_video_duration is not None
+                    and not should_enable_recording_checkpoint(dom_video_duration, segment_seconds)
+                ):
+                    logger.info(
+                        f"[Checkpoint] Player duration {dom_video_duration:.0f}s <= {segment_seconds}s — disabling checkpoints."
+                    )
+                    remove_checkpoint(ckpt_dir)
+                    ckpt_dir, ckpt_manifest = None, None
+                    effective_resume_s = 0.0
+                    base_recorded_s = 0.0
+
+                if effective_resume_s > 0 and dom_video_duration:
+                    actual_record_seconds = resolve_recording_cap(
+                        max(1.0, dom_video_duration - effective_resume_s),
+                        max_record_seconds,
+                        pad_s=_RECORD_DURATION_PAD_SECONDS,
+                    )
 
                 progress_record_seconds = (
                     max(1, math.ceil(dom_video_duration))
@@ -846,7 +1070,7 @@ async def run_extraction(
                     logger.info(
                         f"[MediaRecorder] Frontend progress duration: "
                         f"{progress_record_seconds}s from detected video duration "
-                        f"({dom_video_duration:.1f}s); recording cap is {actual_record_seconds}s."
+                        f"({dom_video_duration:.1f}s); recording cap is {actual_record_seconds or 'unlimited'}."
                     )
                 if phase_callback:
                     phase_callback("heavy_pass_recording", recording_duration=progress_record_seconds)
@@ -939,206 +1163,62 @@ async def run_extraction(
                     }}
                 }}''')
 
-                logger.debug(f"Recording for up to {actual_record_seconds}s with stuck-detection…")
-                _CHECK_INTERVAL = 30      # seconds between health checks
-                _MIN_SIZE_GROWTH = 100_000  # 100 KB/30 s minimum for real video (canvas fallback)
-                _FRAME_EVAL_START = 30    # baseline frame continuity on the first 30s check.
-                _elapsed = 0
-                _frame_strikes = 0        # consecutive checks with identical frame hash
-                _time_strikes = 0         # consecutive checks with non-advancing currentTime
-                _prev_video_time: float | None = None
-                _prev_frame_hash: int | None = None
-                _prev_total_size: int | None = None
-                was_cancelled = False
-                was_stuck = False
-
-                while _elapsed < actual_record_seconds:
-                    if cancel_event and cancel_event.is_set():
-                        was_cancelled = True
-                        break
-                    _tick = min(_CHECK_INTERVAL, actual_record_seconds - _elapsed)
-                    await asyncio.sleep(_tick)
-                    _elapsed += _tick
-                    if cancel_event and cancel_event.is_set():
-                        was_cancelled = True
-                        break
-
-                    # Health check: is the video playing real content?
-                    # Primary:  32×32 canvas pixel hash — detects static image vs real video.
-                    # Fallback: chunk size growth rate — used when canvas is cross-origin blocked.
-                    # Also:     currentTime advancement — diagnostic only; frame changes decide stuck.
-                    try:
-                        health = await target_frame.evaluate(f'''() => {{
-                            const chunks = window.recorderChunks || [];
-                            const totalSize = chunks.reduce((s, b) => s + b.size, 0);
-                            const v = document.querySelector({repr(main_selector)});
-                            const info = {{
-                                chunkCount: chunks.length,
-                                totalSize,
-                                currentTime: v ? v.currentTime : -1,
-                                paused: v ? v.paused : true,
-                                frameHash: null,
-                                frameHashOk: false,
-                            }};
-                            if (!v || !v.videoWidth || !v.videoHeight) return info;
-                            try {{
-                                const canvas = document.createElement('canvas');
-                                canvas.width = 32; canvas.height = 32;
-                                const ctx = canvas.getContext('2d');
-                                ctx.drawImage(v, 0, 0, 32, 32);
-                                const d = ctx.getImageData(0, 0, 32, 32).data;
-                                let hash = 2166136261;
-                                for (let i = 0; i < d.length; i += 4) {{
-                                    hash ^= d[i];
-                                    hash = Math.imul(hash, 16777619);
-                                    hash ^= d[i + 1];
-                                    hash = Math.imul(hash, 16777619);
-                                    hash ^= d[i + 2];
-                                    hash = Math.imul(hash, 16777619);
-                                }}
-                                info.frameHash = hash >>> 0;
-                                info.frameHashOk = true;
-                            }} catch (_) {{
-                                // SecurityError when video source is cross-origin; handled in Python
-                            }}
-                            return info;
-                        }}''')
-
-                        chunk_count = int(health.get("chunkCount", 0))
-                        total_size = int(health.get("totalSize", 0))
-                        current_time = float(health.get("currentTime", -1))
-                        frame_hash = health.get("frameHash")
-                        frame_hash_ok = bool(health.get("frameHashOk", False))
-
-                        logger.info(
-                            f"[MediaRecorder] t={_elapsed}s: "
-                            f"chunks={chunk_count}, size={total_size // 1024}KB, "
-                            f"ct={current_time:.2f}s, "
-                            f"paused={health.get('paused')}, "
-                            f"canvas={'ok (hash=' + str(frame_hash) + ')' if frame_hash_ok else 'blocked'}"
-                        )
-
-                        # If video is paused mid-recording, attempt a silent resume
-                        if health.get("paused") and current_time > 0:
-                            logger.warning(
-                                f"[MediaRecorder] Video paused at t={current_time:.2f}s — attempting resume"
-                            )
-                            try:
-                                await target_frame.evaluate(f'''async () => {{
-                                    const v = document.querySelector({repr(main_selector)});
-                                    if (v && v.paused) await v.play().catch(() => {{}});
-                                }}''')
-                            except Exception:
-                                pass
-
-                        if dom_video_duration and _elapsed >= max(1, dom_video_duration):
-                            logger.info(
-                                f"[MediaRecorder] Recorded {_elapsed}s, matching video duration "
-                                f"~{dom_video_duration:.1f}s — stopping and saving."
-                            )
-                            break
-
-                        if (
-                            dom_video_duration
-                            and _prev_video_time is not None
-                            and _prev_video_time >= max(5.0, dom_video_duration * 0.75)
-                            and current_time >= 0
-                            and current_time + 5.0 < _prev_video_time
-                        ):
-                            logger.info(
-                                f"[MediaRecorder] Video loop detected "
-                                f"(currentTime {current_time:.2f}s after {_prev_video_time:.2f}s) — "
-                                "stopping and saving completed recording."
-                            )
-                            break
-
-                        # No chunks can be normal until a timeslice is emitted; frame checks decide stuck.
-                        if chunk_count == 0 and _elapsed >= _CHECK_INTERVAL:
-                            logger.warning(
-                                "[MediaRecorder] No chunks emitted yet; continuing because frame-change "
-                                "detection is the primary stuck signal."
-                            )
-
-                        # ── Frame content check (primary) ──────────────────────────────
-                        # Baseline at the first 30s check, then treat unchanged frames on
-                        # later 30s checks as stuck strikes.
-                        if frame_hash_ok:
-                            if _elapsed >= _FRAME_EVAL_START:
-                                if _prev_frame_hash is None:
-                                    logger.info(f"[MediaRecorder] Frame baseline set (hash={frame_hash}).")
-                                elif frame_hash == _prev_frame_hash:
-                                    _frame_strikes += 1
-                                    logger.warning(
-                                        f"[MediaRecorder] Frame unchanged (hash={frame_hash}, "
-                                        f"strike {_frame_strikes}/3) — possible static image."
-                                    )
-                                    if _frame_strikes >= 3:
-                                        logger.warning(
-                                            "[MediaRecorder] Static frame confirmed (3 consecutive "
-                                            f"{_CHECK_INTERVAL}s checks) — aborting (recording an image, not a video)."
-                                        )
-                                        was_stuck = True
-                                        break
-                                else:
-                                    if _frame_strikes > 0:
-                                        logger.info(f"[MediaRecorder] Frame changed — resetting strike counter (was {_frame_strikes})")
-                                    _frame_strikes = 0
-                                _prev_frame_hash = frame_hash
-                            else:
-                                logger.info(
-                                    f"[MediaRecorder] Frame hash grace period "
-                                    f"({_elapsed}s < {_FRAME_EVAL_START}s) — deferring baseline"
-                                )
-
-                        # ── Size growth fallback (when canvas is cross-origin blocked) ─
-                        else:
-                            if _elapsed >= _FRAME_EVAL_START and _prev_total_size is not None:
-                                growth = total_size - _prev_total_size
-                                if growth < _MIN_SIZE_GROWTH:
-                                    _frame_strikes += 1
-                                    logger.warning(
-                                        f"[MediaRecorder] Low size growth "
-                                        f"({growth // 1024}KB/{_CHECK_INTERVAL}s, "
-                                        f"strike {_frame_strikes}/3)."
-                                    )
-                                    if _frame_strikes >= 3:
-                                        logger.warning(
-                                            "[MediaRecorder] Insufficient data growth (3 consecutive) — aborting "
-                                            "(likely static/black screen)."
-                                        )
-                                        was_stuck = True
-                                        break
-                                else:
-                                    if _frame_strikes > 0:
-                                        logger.info(f"[MediaRecorder] Size growth recovered — resetting strike counter (was {_frame_strikes})")
-                                    _frame_strikes = 0
-
-                        _prev_total_size = total_size  # always track for absolute-size reference
-
-                        # ── currentTime advancement check ──────────────────────────────
-                        # Diagnostic only. Some players expose unreliable currentTime while
-                        # frames are still changing, so this does not mark the recording stuck.
-                        if (current_time > 1.0 and _prev_video_time is not None
-                                and current_time <= _prev_video_time + 0.5):
-                            _time_strikes += 1
-                            logger.warning(
-                                f"[MediaRecorder] Video not advancing "
-                                f"(ct={current_time:.2f}s was {_prev_video_time:.2f}s, "
-                                f"diagnostic strike {_time_strikes})."
-                            )
-                        elif current_time > 1.0:
-                            if _time_strikes > 0:
-                                logger.info(f"[MediaRecorder] Video advancing again — resetting time-strike counter (was {_time_strikes})")
-                            _time_strikes = 0
-
-                        if current_time >= 0:
-                            _prev_video_time = current_time
-
-                    except Exception as e:
-                        logger.debug(f"MediaRecorder health check error: {e}")
+                rec_status = await target_frame.evaluate(
+                    "() => ({started: !!(window.mediaRecorderStats && window.mediaRecorderStats.started), "
+                    "error: window.mediaRecorderError || null})"
+                )
+                cdp_url: str | None = None
+                if not rec_status.get("started"):
+                    logger.warning(
+                        f"[MediaRecorder] captureStream unavailable ({rec_status.get('error')}); "
+                        "switching to CDP Screencast recorder."
+                    )
+                    was_cancelled, was_stuck, cdp_url = await record_with_cdp_screencast(
+                        heavy_context=heavy_context,
+                        heavy_page=heavy_page,
+                        target_frame=target_frame,
+                        main_selector=main_selector,
+                        actual_record_seconds=actual_record_seconds,
+                        max_record_seconds=max_record_seconds,
+                        dom_video_duration=dom_video_duration,
+                        cancel_event=cancel_event,
+                        progress_callback=progress_callback,
+                        phase_callback=phase_callback,
+                        llm_manager=llm_manager,
+                        duration_pad_s=_RECORD_DURATION_PAD_SECONDS,
+                        checkpoint_dir=ckpt_dir,
+                        checkpoint_manifest=ckpt_manifest,
+                        base_recorded_s=base_recorded_s,
+                        resume_offset_s=effective_resume_s,
+                        segment_seconds=segment_seconds,
+                        ttl_seconds=ttl_seconds,
+                    )
+                else:
+                    logger.debug(f"Recording ({actual_record_seconds or 'unlimited'}s) with human-like watchdog…")
+                    was_cancelled, was_stuck = await watch_mediarecorder(
+                        heavy_page=heavy_page,
+                        target_frame=target_frame,
+                        main_selector=main_selector,
+                        actual_record_seconds=actual_record_seconds,
+                        max_record_seconds=max_record_seconds,
+                        dom_video_duration=dom_video_duration,
+                        cancel_event=cancel_event,
+                        progress_callback=progress_callback,
+                        phase_callback=phase_callback,
+                        llm_manager=llm_manager,
+                        duration_pad_s=_RECORD_DURATION_PAD_SECONDS,
+                        checkpoint_dir=ckpt_dir,
+                        checkpoint_manifest=ckpt_manifest,
+                        base_recorded_s=base_recorded_s,
+                        resume_offset_s=effective_resume_s,
+                        segment_seconds=segment_seconds,
+                        ttl_seconds=ttl_seconds,
+                    )
 
                 if was_cancelled:
                     logger.info("Recording cancelled by user request.")
+                    if ckpt_dir is not None:
+                        remove_checkpoint(ckpt_dir)
                     await heavy_context.close()
                     await browser.close()
                     raise asyncio.CancelledError("Job cancelled during recording")
@@ -1147,126 +1227,59 @@ async def run_extraction(
                     logger.warning(
                         "MediaRecorder aborted — recording was stuck or blank; failing download."
                     )
+                    err_text = "Video failed to download: MediaRecorder output was stuck or blank."
+                    _persist_incomplete_checkpoint("failed", err_text)
                     await heavy_context.close()
                     await browser.close()
-                    raise RuntimeError(
-                        "Video failed to download: MediaRecorder output was stuck or blank."
-                    )
+                    raise RuntimeError(err_text)
+                elif cdp_url:
+                    temp_video_url = cdp_url
+                    if ckpt_dir is not None:
+                        remove_checkpoint(ckpt_dir)
+                    logger.info(f"[Screencast] Recording saved — {cdp_url.split('/')[-1]}")
                 else:
-                    logger.debug("Stopping MediaRecorder…")
-                    try:
-                        async with heavy_page.expect_download(timeout=15000) as dl_info:
-                            await target_frame.evaluate('''async () => {
-                                const downloadText = (name, text) => {
-                                    const blob = new Blob([text], { type: "text/plain" });
-                                    const a = document.createElement("a");
-                                    a.href = URL.createObjectURL(blob);
-                                    a.download = name;
-                                    document.body.appendChild(a);
-                                    a.click();
-                                };
-
-                                if (!window.mediaRecorder) {
-                                    downloadText(
-                                        "failed.txt",
-                                        `missing-media-recorder:${window.mediaRecorderError || "unknown"}`
-                                    );
-                                    return;
-                                }
-
-                                const recorder = window.mediaRecorder;
-                                window.recorderChunks = (window.recorderChunks || []).filter(
-                                    chunk => chunk && chunk.size > 0
-                                );
-
-                                await new Promise((resolve) => {
-                                    const finish = () => setTimeout(resolve, 250);
-                                    recorder.addEventListener("stop", finish, { once: true });
-                                    try {
-                                        if (recorder.state === "recording") recorder.requestData();
-                                    } catch (_) {}
-                                    try {
-                                        if (recorder.state !== "inactive") recorder.stop();
-                                        else finish();
-                                    } catch (_) {
-                                        finish();
-                                    }
-                                });
-
-                                window.recorderChunks = (window.recorderChunks || []).filter(
-                                    chunk => chunk && chunk.size > 0
-                                );
-                                const totalSize = window.recorderChunks.reduce((sum, chunk) => sum + chunk.size, 0);
-                                if (totalSize <= 0) {
-                                    const stats = JSON.stringify(window.mediaRecorderStats || {});
-                                    downloadText(
-                                        "failed.txt",
-                                        `empty-media-recorder:${totalSize}:` +
-                                        `${window.mediaRecorderError || "no-recorder-error"}:${stats}`
-                                    );
-                                    return;
-                                }
-
-                                const blob = new Blob(window.recorderChunks, { type: "video/webm" });
-                                const a = document.createElement("a");
-                                a.href = URL.createObjectURL(blob);
-                                a.download = "recording.webm";
-                                document.body.appendChild(a);
-                                a.click();
-                            }''')
-                        download = await dl_info.value
-                        if "recording.webm" in download.suggested_filename:
-                            filename = f"{uuid.uuid4().hex}.webm"
-                            vid_path = os.path.join(storage, filename)
-                            await download.save_as(vid_path)
-                            saved_size = os.path.getsize(vid_path) if os.path.exists(vid_path) else 0
-                            logger.info(
-                                f"[MediaRecorder] Saved WebM recording: "
-                                f"{os.path.basename(vid_path)} ({saved_size // 1024}KB)."
-                            )
-                            mp4_path = _convert_to_mp4(vid_path)
-                            if not mp4_path:
-                                raise RuntimeError(
-                                    "MediaRecorder output was empty or corrupt; recording failed."
-                                )
-                            final_filename = os.path.basename(mp4_path)
-                            temp_video_url = f"{_settings.base_url}/temp_storage/{final_filename}"
-                            logger.debug(f"Final recording URL: {temp_video_url}")
-                        else:
-                            failure_path = os.path.join(storage, f"{uuid.uuid4().hex}_{download.suggested_filename}")
-                            failure_detail = download.suggested_filename
-                            try:
-                                await download.save_as(failure_path)
-                                with open(failure_path, "r", encoding="utf-8", errors="replace") as failure_file:
-                                    failure_detail = failure_file.read(1000).strip() or failure_detail
-                            except Exception as read_err:
-                                failure_detail = f"{failure_detail}; could not read failure detail: {read_err}"
-                            finally:
-                                try:
-                                    if os.path.exists(failure_path):
-                                        os.remove(failure_path)
-                                except Exception:
-                                    pass
-                            logger.error(
-                                f"MediaRecorder download failed: "
-                                f"{failure_detail}"
-                            )
-                            raise RuntimeError(
-                                f"MediaRecorder output was empty or unavailable: {failure_detail}"
-                            )
-                    except Exception as e:
-                        logger.error(f"MediaRecorder Heavy Pass failed: {e}")
-                        await heavy_context.close()
-                        await browser.close()
-                        raise
+                    saved_segs = (
+                        valid_recording_segments(ckpt_dir, ckpt_manifest.get("segments"))
+                        if (ckpt_dir is not None and ckpt_manifest is not None)
+                        else []
+                    )
+                    if saved_segs and ckpt_dir is not None and ckpt_manifest is not None:
+                        ckpt_manifest["segments"] = saved_segs
+                        merged_url = await asyncio.to_thread(
+                            finalize_recording_segments, ckpt_dir, ckpt_manifest, storage
+                        )
+                        if not merged_url:
+                            err_text = "MediaRecorder checkpoint segments could not be assembled."
+                            _persist_incomplete_checkpoint("failed", err_text)
+                            raise RuntimeError(err_text)
+                        temp_video_url = merged_url
+                        remove_checkpoint(ckpt_dir)
+                        if progress_callback:
+                            progress_callback(100)
+                        logger.info(f"[Checkpoint] Assembled MediaRecorder recording — {merged_url.split('/')[-1]}")
+                    else:
+                        if ckpt_dir is not None:
+                            remove_checkpoint(ckpt_dir)
+                        mp4_path = await download_mediarecorder_to_mp4(
+                            heavy_page, target_frame, storage, restart_after=False
+                        )
+                        if not mp4_path:
+                            raise RuntimeError("MediaRecorder output was empty or corrupt; recording failed.")
+                        temp_video_url = f"{_settings.base_url}/temp_storage/{os.path.basename(mp4_path)}"
+                        if progress_callback:
+                            progress_callback(100)
+                        logger.info(f"Final recording URL: {temp_video_url}")
 
                 await heavy_context.close()
+                _heavy_persist_fn = None
 
             await browser.close()
 
     except asyncio.CancelledError:
         raise
     except Exception as e:
+        if _heavy_persist_fn:
+            _heavy_persist_fn("failed", str(e))
         raise Exception(f"Playwright pipeline failed: {e}")
 
     # Extract thumbnail from page HTML

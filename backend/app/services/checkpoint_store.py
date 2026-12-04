@@ -20,7 +20,7 @@ logger = logging.getLogger("CheckpointStore")
 CHECKPOINTS_SUBDIR = "checkpoints"
 MANIFEST_FILENAME = "manifest.json"
 CHECKPOINT_TERMINAL_STATUSES = ("done", "cancelled")
-_SAFE_KEY_RE = re.compile(r"^[a-fA-F0-9_-]{8,64}$")
+_SAFE_KEY_RE = re.compile(r"^[a-zA-Z0-9_-]{8,64}$")
 _FINGERPRINT_WINDOW = 512 * 1024  # 512 KiB head + tail
 
 
@@ -113,6 +113,32 @@ def is_manifest_stale(
     if (now - float(updated_at)) >= ttl_seconds:
         return True
     return False
+
+
+def valid_recording_segments(
+    ckpt_dir: Path,
+    recorded_segments: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Verify recorded MP4 segment files exist cleanly inside `<ckpt_dir>/segments`."""
+    seg_dir = ckpt_dir / "segments"
+    valid: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in recorded_segments or ():
+        if not isinstance(item, dict):
+            continue
+        fname = os.path.basename(str(item.get("file") or ""))
+        if not fname or fname in seen:
+            continue
+        seg_path = seg_dir / fname
+        if seg_path.is_file() and seg_path.stat().st_size > 1_024:
+            seen.add(fname)
+            valid.append({
+                "file": fname,
+                "start_s": float(item.get("start_s") or 0.0),
+                "end_s": float(item.get("end_s") or 0.0),
+                "duration_s": float(item.get("duration_s") or 0.0),
+            })
+    return valid
 
 
 def valid_completed_chunks(
@@ -350,6 +376,27 @@ def cleanup_stale_storage(
                 continue
 
             assert manifest is not None
+            kind = str(manifest.get("kind") or "enhance").lower()
+            if kind == "recording":
+                valid_segs = valid_recording_segments(entry, manifest.get("segments"))
+                if not valid_segs:
+                    shutil.rmtree(entry, ignore_errors=True)
+                    report.removed_checkpoints.append(entry.name)
+                    continue
+                if manifest.get("status") == "in_progress":
+                    manifest["status"] = "interrupted"
+                manifest["segments"] = valid_segs
+                manifest["recorded_seconds"] = round(
+                    sum(float(s.get("duration_s") or 0.0) for s in valid_segs), 3
+                )
+                manifest["last_media_time_s"] = max(
+                    [float(s.get("end_s") or 0.0) for s in valid_segs],
+                    default=float(manifest.get("last_media_time_s") or 0.0),
+                )
+                write_manifest_atomic(entry, manifest)
+                report.resumable_manifests.append(manifest)
+                continue
+
             source_path = str(manifest.get("source_path") or "")
             if not (source_path and os.path.isfile(source_path) and os.path.getsize(source_path) > 0):
                 shutil.rmtree(entry, ignore_errors=True)

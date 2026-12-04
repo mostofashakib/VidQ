@@ -61,6 +61,7 @@ class Settings:
         self.translate_llm_provider: str = os.getenv("TRANSLATE_LLM_PROVIDER", self.llm_provider).lower().strip()
         self.ollama_host: str = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")
         self.ollama_model: str = os.getenv("OLLAMA_MODEL", "bonsai-2:4b")
+        self.ollama_num_ctx: int = max(4096, int(os.getenv("OLLAMA_NUM_CTX", "16384") or "16384"))
 
         # Transcription adapter for the Translate feature
         # Options: faster_whisper (default, local) | openai_whisper

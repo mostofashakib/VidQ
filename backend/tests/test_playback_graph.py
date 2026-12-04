@@ -262,3 +262,128 @@ async def test_the_llm_reasons_only_after_a_click_failed_to_start_playback():
         await graph.run(PlaybackState(page=mock_page, llm_manager=mock_llm, max_attempts=3))
 
     assert [call.kwargs.get("think") for call in mock_llm.execute.call_args_list] == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_vision_facade_state_uses_dom_click_without_pixel_fallback():
+    """Vision diagnosing `facade_or_embed_gate` invokes DOM-preferred selector click and skips blind pixels."""
+    mock_page = MagicMock()
+    mock_page.viewport_size = {"width": 1920, "height": 1080}
+    mock_page.url = "https://site.example/v/1"
+    mock_page.frames = [mock_page]
+    mock_page.content = AsyncMock(return_value="<html><div id='player-wrapper'><div class='play-button'></div></div></html>")
+
+    mock_llm = MagicMock()
+    mock_llm.execute = AsyncMock(return_value={
+        "page_state": "facade_or_embed_gate",
+        "action_type": "dom_click",
+        "action_selector": "#player-wrapper .play-button",
+        "pixel_x": None,
+        "pixel_y": None,
+        "reason": "Thumbnail facade with play overlay waiting to mount player iframe",
+    })
+
+    goal_state = {"ready": False}
+
+    async def goal_fn(page):
+        return goal_state["ready"]
+
+    graph = PlaybackGraph(
+        is_playing_fn=AsyncMock(return_value=False),
+        pre_pass_fn=AsyncMock(return_value=0),
+        force_play_js_fn=AsyncMock(return_value=False),
+        try_direct_play_fn=AsyncMock(return_value=False),
+        media_session_fn=AsyncMock(return_value=False),
+        request_fullscreen_fn=AsyncMock(),
+        goal_reached_fn=goal_fn,
+        skip_fullscreen=True,
+    )
+
+    with patch("app.services.scraper.playback_graph.ComputerUse") as mock_cu_cls, \
+            patch("app.services.scraper.playback_graph.asyncio.sleep", new=AsyncMock()):
+        mock_cu = MagicMock()
+        mock_cu.screenshot = AsyncMock(return_value=b"fake-jpeg")
+        mock_cu.aria_snapshot = AsyncMock(return_value="")
+        mock_cu.aria_snapshot_for_frame = AsyncMock(return_value="")
+
+        async def mock_dom_click(selector, prefer_dom=False):
+            assert prefer_dom is True
+            goal_state["ready"] = True
+            return True
+
+        mock_cu.click_by_selector = AsyncMock(side_effect=mock_dom_click)
+        mock_cu.find_play_by_pixel = AsyncMock()
+        mock_cu_cls.return_value = mock_cu
+
+        state = PlaybackState(page=mock_page, llm_manager=mock_llm, max_attempts=2)
+        result = await graph.run(state)
+
+    assert result is True
+    assert state.last_page_state == "facade_or_embed_gate"
+    assert state.last_action_type == "dom_click"
+    mock_cu.find_play_by_pixel.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_vision_wait_and_scroll_and_abort_actions():
+    """Vision handles `loading` -> wait, `below_fold` -> scroll, `blocked_or_unavailable` -> abort."""
+    mock_page = MagicMock()
+    mock_page.viewport_size = {"width": 1920, "height": 1080}
+    mock_page.url = "https://site.example/v/2"
+    mock_page.frames = [mock_page]
+    mock_page.content = AsyncMock(return_value="<html><body><div>Loading...</div></body></html>")
+
+    mock_llm = MagicMock()
+    mock_llm.execute = AsyncMock(side_effect=[
+        {"page_state": "below_fold", "action_type": "scroll", "reason": "Player is below fold"},
+        {"page_state": "loading", "action_type": "wait", "reason": "Spinner still visible"},
+        {"page_state": "blocked_or_unavailable", "action_type": "abort", "reason": "Video removed (404)"},
+    ])
+
+    graph = PlaybackGraph(
+        is_playing_fn=AsyncMock(return_value=False),
+        pre_pass_fn=AsyncMock(return_value=0),
+        force_play_js_fn=AsyncMock(return_value=False),
+        try_direct_play_fn=AsyncMock(return_value=False),
+        media_session_fn=AsyncMock(return_value=False),
+        request_fullscreen_fn=AsyncMock(),
+    )
+
+    with patch("app.services.scraper.playback_graph.ComputerUse") as mock_cu_cls, \
+            patch("app.services.scraper.playback_graph.asyncio.sleep", new=AsyncMock()):
+        mock_cu = MagicMock()
+        mock_cu.screenshot = AsyncMock(return_value=b"fake-jpeg")
+        mock_cu.aria_snapshot = AsyncMock(return_value="")
+        mock_cu.aria_snapshot_for_frame = AsyncMock(return_value="")
+        mock_cu.scroll = AsyncMock()
+        mock_cu.click_by_selector = AsyncMock()
+        mock_cu_cls.return_value = mock_cu
+
+        state = PlaybackState(page=mock_page, llm_manager=mock_llm, max_attempts=5)
+        result = await graph.run(state)
+
+    assert result is False
+    assert mock_llm.execute.call_count == 3
+    mock_cu.scroll.assert_awaited_once_with("down", 450)
+    mock_cu.click_by_selector.assert_not_awaited()
+    assert any("VisionScroll" in h for h in state.history)
+    assert any("VisionWait" in h for h in state.history)
+    assert any("VisionAbort" in h for h in state.history)
+
+
+def test_parse_vision_plan_handles_modern_and_legacy_payloads():
+    from app.services.scraper.playback_graph import parse_vision_plan
+
+    modern = parse_vision_plan({
+        "page_state": "mirror_selection",
+        "action_type": "dom_click",
+        "action_selector": ".srv[data-link='1']",
+        "reason": "Select server mirror",
+    })
+    assert modern["action_type"] == "dom_click"
+    assert modern["selector"] == ".srv[data-link='1']"
+
+    legacy = parse_vision_plan({"action_selector": "#play", "pixel_x": 100, "pixel_y": 200, "reason": "Play"})
+    assert legacy["action_type"] == "click"
+    assert legacy["pixel_x"] == 100
+    assert legacy["pixel_y"] == 200

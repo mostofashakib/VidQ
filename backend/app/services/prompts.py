@@ -37,19 +37,26 @@ class Prompts:
         aria_snapshot: str = "",
         viewport_width: int = 1920,
         viewport_height: int = 1080,
+        state_summary: str = "",
     ) -> str:
         """
-        Prompt for the agentic playback loop.
-        Accepts an optional aria_snapshot (compact YAML-like ARIA tree) that
-        gives the LLM a semantic view of all interactive elements — more
-        reliable than parsing raw HTML for non-standard players.
-        viewport_width/viewport_height are the exact pixel dimensions of the
-        attached screenshot so the LLM can return accurate coordinates.
+        State-aware vision prompt for browser automation.
+        Shows the vision model the live browser state, screenshot, ARIA tree,
+        and interactive HTML so it diagnoses the current page state first and
+        picks the matching action (`dom_click`, `click`, `wait`, `scroll`,
+        `done`, or `abort`).
         """
         context = (
-            f"ATTEMPT {attempt + 1}: the previous click did NOT start playback. "
-            "Look more carefully — something is still blocking or the wrong element was chosen.\n\n"
+            f"ATTEMPT {attempt + 1}: the previous action did NOT achieve active media yet. "
+            "Compare the screenshot and browser state below to see what changed and choose the next step.\n\n"
             if attempt > 0
+            else ""
+        )
+        state_section = (
+            "\nLIVE BROWSER STATE (DOM / frames / videos / previous action):\n"
+            + state_summary.strip()
+            + "\n"
+            if state_summary
             else ""
         )
         aria_section = (
@@ -60,54 +67,42 @@ class Prompts:
             else ""
         )
         return (
-            "You are a browser automation agent. Your only goal: find the ONE element to click "
-            "RIGHT NOW that will make the video play.\n\n"
+            "You are a vision-guided browser automation agent. First inspect the screenshot "
+            "and LIVE BROWSER STATE to diagnose what is currently on screen, then pick the ONE "
+            "right next action.\n\n"
             f"{context}"
             f"SCREENSHOT INFO: The attached screenshot is EXACTLY {viewport_width}×{viewport_height} pixels "
             f"and matches the browser viewport 1:1. Pixel (0,0) is the TOP-LEFT corner; "
             f"pixel ({viewport_width - 1},{viewport_height - 1}) is the BOTTOM-RIGHT corner. "
             "All pixel_x/pixel_y values you return MUST be integers within these bounds.\n\n"
-            "INTERACTION TIERS — work through these in order:\n\n"
-            "TIER 1 — ACCESSIBILITY TREE (if provided)\n"
-            "Check the ARIA snapshot first. It lists every interactive element with its role and "
-            "accessible name. Use it to identify:\n"
-            "  • Consent buttons (name: 'Accept', 'Accept All', 'OK', 'Agree', 'Got It')\n"
-            "  • Ad skip/close buttons (name contains 'Skip', 'Close', 'Dismiss')\n"
-            "  • Play buttons (role=button, name contains 'Play')\n"
-            "If found in the ARIA tree, set action_selector to the most specific CSS selector "
-            "that targets the same element.\n\n"
-            "TIER 2 — HTML TAGS (fall through when ARIA tree is absent or incomplete)\n"
-            "1. COOKIE / CONSENT BANNER  — look for a <div>/<section> whose class/id contains "
-            "   'cookie', 'consent', 'gdpr', 'notice', 'banner', or 'popup'. "
-            "   Inside it find an <a>/<button> whose text is 'OK', 'Accept', 'Accept All', "
-            "   'I Accept', 'Agree', 'Got It', or 'Allow'. Return its most specific selector.\n"
-            "2. AD TIMER / SKIP BUTTON  — any element whose class/id contains "
-            "   'skip', 'skip-ad', 'ad-close', 'countdown', 'timer'.\n"
-            "3. AD OVERLAY CLOSE BUTTON  — button/span with aria-label='Close' or class "
-            "   containing 'close'/'dismiss' inside an 'ad'/'overlay'/'modal' parent.\n"
-            "4. VIDEO PLAY BUTTON OVERLAY  — <button>/<div> with class/id containing "
-            "   'play', 'big-play', 'vjs-big-play-button', 'jw-display-icon', 'play-btn', "
-            "   or aria-label containing 'play'.\n"
-            "5. VIDEO PLAYER CONTROLS PLAY  — button inside '.controls'/'.vjs-control-bar' "
-            "   whose aria-label or title contains 'Play'.\n"
-            "6. The <video> element itself (clicking often toggles play).\n\n"
-            "TIER 3 — SCREENSHOT PIXEL COORDINATES (when CSS/ARIA cannot reach the element)\n"
-            f"The screenshot is {viewport_width}×{viewport_height} pixels. "
-            "If you can SEE the play button, consent button, or skip button visually but it "
-            "lives inside a sandboxed iframe, canvas, or has no usable CSS selector, return "
-            "its CENTER pixel position as pixel_x (0 = left edge) and pixel_y (0 = top edge). "
-            "Be precise — identify the exact center of the clickable icon, not the surrounding container. "
-            "Leave pixel_x/pixel_y null if a working CSS selector covers the element.\n\n"
-            "IMPORTANT RULES:\n"
-            "- If you see a consent banner or ad overlay, ALWAYS handle it first before trying to play.\n"
-            "- Return the MOST SPECIFIC CSS selector possible for action_selector.\n"
-            f"- pixel_x must be 0–{viewport_width - 1}; pixel_y must be 0–{viewport_height - 1}.\n"
-            "- Do NOT set action_selector to null if a CSS selector exists.\n"
-            "- Do NOT provide pixel coordinates if a CSS selector is sufficient.\n\n"
+            "STEP 1 — DIAGNOSE `page_state` FROM THE SCREENSHOT:\n"
+            "  • consent_or_age_gate      — Cookie banner, GDPR popup, or 18+/age verification gate\n"
+            "  • ad_or_overlay            — Ad banner, fake close/popup modal, or skip-ad countdown\n"
+            "  • facade_or_embed_gate     — Lazy player wrapper / thumbnail with play icon overlay or 'Click to watch/load' facade before an actual <video>/<iframe> loads\n"
+            "  • mirror_selection         — Multiple server/mirror/player buttons needing selection\n"
+            "  • loading                  — Spinner, buffering indicator, or iframe currently loading\n"
+            "  • paused_player            — Real video player is visible and ready, waiting for Play\n"
+            "  • playing                  — Video is already visibly playing\n"
+            "  • below_fold               — Player or embed area is off-screen / cut off below the fold\n"
+            "  • blocked_or_unavailable   — Video deleted, 404, geo-blocked, or Cloudflare block\n\n"
+            "STEP 2 — CHOOSE `action_type` FOR THAT STATE:\n"
+            "  • dom_click — Best for `facade_or_embed_gate` or `mirror_selection` (e.g. `#player-wrapper .play-button`, `.play-button`, `#overlay_layer`, `.wp-btn-iframe__shortcode`, `.srv`) to trigger JS player mount callbacks via selector WITHOUT tripping coordinate ad hijacks.\n"
+            "  • click     — Use for `consent_or_age_gate`, `ad_or_overlay`, `paused_player`, or visual-only buttons inside sandboxed iframes/canvas (via CSS selector or center pixel_x/pixel_y).\n"
+            "  • wait      — Use for `loading` (spinner/buffering already in progress; do not interrupt).\n"
+            "  • scroll    — Use for `below_fold` when the video player is lower on the page.\n"
+            "  • done      — Use for `playing` when the main video is already active.\n"
+            "  • abort     — Use ONLY when `blocked_or_unavailable` confirms no video can load.\n\n"
+            "INTERACTION TIERS FOR CLICK TARGETS:\n"
+            "1. Use the ACCESSIBILITY TREE or INTERACTIVE HTML to find the most specific CSS selector (`action_selector`).\n"
+            "2. Leave `pixel_x`/`pixel_y` null whenever `action_selector` identifies the element.\n"
+            "3. Only provide `pixel_x`/`pixel_y` when you see a button in the screenshot (e.g. inside an isolated iframe/canvas) that has no usable selector.\n\n"
             "Return ONLY valid JSON — no markdown, no <think> block, no extra text:\n"
-            '{"action_selector": "selector or null", '
+            '{"page_state": "one state above", '
+            '"action_type": "dom_click|click|wait|scroll|done|abort", '
+            '"action_selector": "selector or null", '
             '"pixel_x": null, "pixel_y": null, '
-            '"reason": "one sentence why"}\n'
+            '"reason": "one short sentence explaining what the screenshot shows and why this action fits"}'
+            + state_section
             + aria_section
             + "\nINTERACTIVE HTML:\n"
             + interactive_html

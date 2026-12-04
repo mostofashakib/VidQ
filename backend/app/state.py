@@ -15,7 +15,13 @@ from app.services.transcription import (
 
 _settings = get_settings()
 
-_providers = [OllamaProvider(model_name=_settings.ollama_model, host=_settings.ollama_host)]
+_providers = [
+    OllamaProvider(
+        model_name=_settings.ollama_model,
+        host=_settings.ollama_host,
+        num_ctx=_settings.ollama_num_ctx,
+    )
+]
 if _settings.openai_api_key:
     _providers.append(OpenAIProvider(
         api_key=_settings.openai_api_key,

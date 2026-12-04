@@ -287,38 +287,74 @@ def enqueue_video(data: dict = Body(...), token: str = Depends(verify_token)):
     }
 
 
-@router.get("/queue/{job_id}")
-def get_queue_status(job_id: str, token: str = Depends(verify_token)):
-    """Poll job status. Returns status, and result/error when done."""
-    queue = _get_queue()
-    job = queue.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
-
+def _recording_job_payload(job, queue) -> dict:
+    """Format a RecordingJob cleanly for queue list, status, and resume responses."""
     response = {
         "job_id": job.job_id,
         "url": job.url,
-        "status": job.status,
+        "title": job.title_hint,
+        "status": job.status.value if hasattr(job.status, "value") else job.status,
+        "resumable": bool(job.resumable),
+        "recorded_seconds": round(float(job.recorded_seconds or 0.0), 1),
+        "last_media_time_s": round(float(job.last_media_time_s or 0.0), 1),
+        "checkpoint_segments": int(job.checkpoint_segments or 0),
     }
-
-    if job.status == "queued":
-        response["queue_position"] = queue.position(job_id)
-    elif job.status == "processing":
+    if job.expires_at is not None:
+        response["expires_at"] = job.expires_at
+    status_val = response["status"]
+    if status_val == "queued":
+        response["queue_position"] = queue.position(job.job_id)
+    elif status_val in ("processing", "interrupted"):
         response["phase"] = job.phase
         response["recording_started_at"] = job.recording_started_at
         response["download_progress"] = job.download_progress
         response["recording_duration"] = job.recording_duration
-    elif job.status == "done":
+        if job.error:
+            response["error"] = job.error
+    elif status_val == "done":
         response["result"] = job.result
-    elif job.status == "failed":
+    elif status_val == "failed":
         response["error"] = job.error
-
     return response
+
+
+@router.get("/queue")
+def list_queue_jobs(token: str = Depends(verify_token)):
+    """List active and resumable video recording jobs."""
+    queue = _get_queue()
+    return [
+        _recording_job_payload(job, queue)
+        for job in queue.list_jobs()
+        if (job.status.value if hasattr(job.status, "value") else job.status) != "cancelled"
+    ]
+
+
+@router.get("/queue/{job_id}")
+def get_queue_status(job_id: str, token: str = Depends(verify_token)):
+    """Poll job status. Returns status, and result/error/checkpoint state."""
+    queue = _get_queue()
+    job = queue.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return _recording_job_payload(job, queue)
+
+
+@router.post("/queue/{job_id}/resume", status_code=200)
+def resume_queue_job(job_id: str, token: str = Depends(verify_token)):
+    """Resume an interrupted or failed recording job from its saved checkpoint."""
+    queue = _get_queue()
+    try:
+        job = queue.resume(job_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Job not found")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return _recording_job_payload(job, queue)
 
 
 @router.delete("/queue/{job_id}", status_code=200)
 def cancel_queue_job(job_id: str, token: str = Depends(verify_token)):
-    """Cancel a queued or processing job."""
+    """Cancel a queued, interrupted, or processing job."""
     queue = _get_queue()
     job = queue.get(job_id)
     if not job:
