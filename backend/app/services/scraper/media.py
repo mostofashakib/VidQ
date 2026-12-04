@@ -11,6 +11,7 @@ import imageio_ffmpeg
 from bs4 import BeautifulSoup
 
 from app.config import get_settings
+from app.services.scraper.hls_segments import download_segments, find_disguised_segments
 from app.services.video_utils import ensure_min_quality
 
 logger = logging.getLogger("VideoScraper")
@@ -588,6 +589,18 @@ async def _download_video_direct(
     timeout_s = _download_budget_s(timeout_s, total_duration_s)
     storage = _settings.temp_storage_dir
     os.makedirs(storage, exist_ok=True)
+
+    # Segments hidden behind a decoy header defeat both ffmpeg and yt-dlp,
+    # so those streams are fetched and unwrapped here instead.
+    if "m3u8" in video_url.lower():
+        headers = {"Referer": referer, "User-Agent": user_agent}
+        async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=30) as client:
+            segment_urls = await find_disguised_segments(client, video_url)
+            if segment_urls:
+                return await _download_unwrapped_hls(
+                    client, segment_urls, timeout_s, progress_callback,
+                )
+
     try:
         ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
         out_path = os.path.join(storage, f"{uuid.uuid4().hex}.mp4")
@@ -645,6 +658,45 @@ async def _download_video_direct(
     except Exception as e:
         logger.warning(f"yt-dlp download error: {e}")
 
+    return None
+
+
+async def _download_unwrapped_hls(
+    client: httpx.AsyncClient,
+    segment_urls: list[str],
+    timeout_s: float,
+    progress_callback=None,
+) -> str | None:
+    """Fetch decoy-wrapped HLS segments as one transport stream, then remux it to MP4."""
+    storage = _settings.temp_storage_dir
+    stem = uuid.uuid4().hex
+    ts_path = os.path.join(storage, f"{stem}.ts")
+    out_path = os.path.join(storage, f"{stem}.mp4")
+    logger.info(f"Unwrapped HLS download: {len(segment_urls)} segments")
+    try:
+        await asyncio.wait_for(
+            download_segments(client, segment_urls, ts_path, progress_callback),
+            timeout=timeout_s,
+        )
+        cmd = [
+            imageio_ffmpeg.get_ffmpeg_exe(), "-y",
+            "-f", "mpegts",
+            "-i", ts_path,
+            "-c", "copy",
+            "-progress", "pipe:1",
+            "-nostats",
+            out_path,
+        ]
+        return await _stream_ffmpeg_download(
+            cmd, out_path, timeout_s=timeout_s, label="unwrapped HLS remux",
+        )
+    except asyncio.TimeoutError:
+        logger.warning(f"Unwrapped HLS download timed out ({timeout_s:.0f}s)")
+    except Exception as e:
+        logger.warning(f"Unwrapped HLS download failed: {e}")
+    finally:
+        if os.path.exists(ts_path):
+            os.remove(ts_path)
     return None
 
 
