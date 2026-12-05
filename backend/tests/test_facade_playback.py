@@ -1,11 +1,8 @@
-"""Unit tests for DOM click-facade activation, iframe ad filtering, and CF relaunch."""
-
-from types import SimpleNamespace
+"""Unit tests for DOM click-facade activation, iframe ad filtering, and headless launch."""
 
 import pytest
 
 from app.services.scraper import pipeline
-from app.services.scraper.browser_adapter import ManagedBrowser
 from app.services.scraper.media import _get_main_playing_video_url
 from app.services.scraper.playback import (
     _DOM_CLICK_FACADE_JS,
@@ -124,54 +121,6 @@ async def test_get_main_playing_video_url_skips_ad_iframe_for_real_player_frame(
 
 
 @pytest.mark.asyncio
-async def test_relaunch_offscreen_patchright_upgrades_headless_patchright(monkeypatch):
-    launched = []
-
-    class FakeCDPSession:
-        async def send(self, method):
-            return {"userAgent": "Chrome/147.0.0.0"}
-
-        async def detach(self):
-            pass
-
-    class StubBrowser:
-        def __init__(self):
-            self.closed = False
-
-        async def new_browser_cdp_session(self):
-            return FakeCDPSession()
-
-        async def close(self):
-            self.closed = True
-
-    old_raw = StubBrowser()
-    old_browser = ManagedBrowser(old_raw, provider_name="patchright", native_fingerprint=True)
-    new_raw = StubBrowser()
-    new_browser = ManagedBrowser(new_raw, provider_name="patchright", native_fingerprint=True)
-
-    async def fake_launch(playwright, settings, user_agent, args):
-        launched.append((settings.browser_provider, settings.browser_headless))
-        return new_browser
-
-    monkeypatch.setattr(pipeline, "launch_browser", fake_launch)
-    settings = SimpleNamespace(browser_provider="patchright", browser_headless=True, agent_browser_command="ab")
-
-    upgraded = await pipeline._relaunch_offscreen_patchright(None, settings, old_browser, "UA")
-
-    assert launched == [("patchright", False)]
-    assert upgraded == (new_browser, "Chrome/147.0.0.0")
-    assert old_raw.closed is True
-
-
-@pytest.mark.asyncio
-async def test_relaunch_offscreen_patchright_skips_when_already_non_headless():
-    old_browser = ManagedBrowser(SimpleNamespace(), provider_name="patchright", native_fingerprint=True)
-    settings = SimpleNamespace(browser_provider="patchright", browser_headless=False)
-
-    assert await pipeline._relaunch_offscreen_patchright(None, settings, old_browser, "UA") is None
-
-
-@pytest.mark.asyncio
 async def test_computer_use_prefer_dom_runs_dom_click_before_native_click():
     from app.services.scraper.computer_use import ComputerUse
 
@@ -197,3 +146,13 @@ async def test_computer_use_prefer_dom_runs_dom_click_before_native_click():
     order.clear()
     assert await cu.click_by_selector("#play", prefer_dom=False) is True
     assert order == [("native", "#play")]
+
+
+def test_pipeline_never_overrides_headless_setting():
+    # BROWSER_HEADLESS decides alone: no fallback may relaunch a visible Chrome.
+    import inspect
+
+    source = inspect.getsource(pipeline)
+
+    assert "browser_headless=False" not in source
+    assert "browser_headless = False" not in source
