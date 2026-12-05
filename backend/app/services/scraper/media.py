@@ -18,6 +18,11 @@ logger = logging.getLogger("VideoScraper")
 
 _settings = get_settings()
 
+# Pre-rolls and outstream ads run up to a minute.
+AD_MAX_SECONDS = 60
+# yt-dlp extractors that guess at a page's first <video> tag, which is often an ad.
+_YTDLP_GENERIC_EXTRACTORS = frozenset({"Generic", "HTML5MediaEmbed"})
+
 _AD_DOMAINS = frozenset([
     'tsyndicate.com', 'svacdn.tsyndicate.com', 'saawsedge.com', 'sacdnssedge.com', 'strpst.com', 'whitetrafsa.com',
     'doubleclick.net', 'googlesyndication.com',
@@ -455,6 +460,7 @@ async def _try_ytdlp_on_page(
     storage = _settings.temp_storage_dir
     os.makedirs(storage, exist_ok=True)
     out_path = os.path.join(storage, f"{uuid.uuid4().hex}.mp4")
+    extractor_path = f"{out_path}.extractor"
 
     cmd = [
         "yt-dlp",
@@ -463,12 +469,13 @@ async def _try_ytdlp_on_page(
         "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
         "--user-agent", user_agent,
         "--add-header", f"Referer:{referer or url}",
+        "--print-to-file", "after_move:%(extractor_key)s", extractor_path,
         "-o", out_path,
         url,
     ]
     logger.info(f"yt-dlp page extraction: {url[:100]}")
     try:
-        return await _stream_ytdlp_download(
+        served_url = await _stream_ytdlp_download(
             cmd,
             out_path,
             timeout_s=timeout_s,
@@ -476,9 +483,45 @@ async def _try_ytdlp_on_page(
             label="yt-dlp page extraction",
             quiet_unsupported=True,
         )
+        if served_url and _is_generic_ad_clip(extractor_path, os.path.join(storage, served_url.rsplit("/", 1)[-1])):
+            return None
+        return served_url
     except Exception as e:
         logger.warning(f"yt-dlp page extraction error: {e}")
+    finally:
+        _remove_quietly(extractor_path)
     return None
+
+
+def _is_generic_ad_clip(extractor_path: str, video_path: str) -> bool:
+    """
+    True (and the clip is deleted) when yt-dlp's generic extractor grabbed an
+    ad-length clip. That extractor takes a page's first <video> tag, which on
+    many sites is a banner ad while the real player sits in an iframe.
+    """
+    try:
+        with open(extractor_path) as f:
+            extractor_key = f.read().strip()
+    except OSError:
+        return False
+    if extractor_key not in _YTDLP_GENERIC_EXTRACTORS:
+        return False
+    duration = _probe_file_duration(video_path)
+    if duration is None or duration >= AD_MAX_SECONDS:
+        return False
+    logger.info(
+        f"yt-dlp page extraction: rejecting {duration:.1f}s clip from the {extractor_key} "
+        f"extractor as a likely ad — {os.path.basename(video_path)}"
+    )
+    _remove_quietly(video_path)
+    return True
+
+
+def _remove_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
 
 
 async def _download_embed_video(
