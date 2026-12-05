@@ -451,3 +451,54 @@ async def test_ytdlp_download_streams_newline_percentage_progress(monkeypatch, t
     assert res == "http://test/yt.mp4"
     assert "--newline" in observed_cmds[0]
     assert updates == [0, 42, 99, 100]
+
+
+# ── yt-dlp page fast path: ad clips from the generic extractor ───────────────
+
+def _fake_ytdlp_page_download(monkeypatch, tmp_path, extractor_key: str, duration_s: float):
+    """Stand in for a yt-dlp page download that used `extractor_key` and wrote a clip of `duration_s`."""
+    monkeypatch.setattr(media._settings, "temp_storage_dir", str(tmp_path))
+
+    async def fake_stream(cmd, out_path, **kwargs):
+        if "--print-to-file" in cmd:
+            extractor_file = cmd[cmd.index("--print-to-file") + 2]
+            with open(extractor_file, "w") as f:
+                f.write(extractor_key + "\n")
+        with open(out_path, "wb") as f:
+            f.write(b"0" * 20_000)
+        return f"http://test/temp_storage/{os.path.basename(out_path)}"
+
+    monkeypatch.setattr(media, "_stream_ytdlp_download", fake_stream)
+    monkeypatch.setattr(media, "_probe_file_duration", lambda path: duration_s)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extractor_key", ["HTML5MediaEmbed", "Generic"])
+async def test_ytdlp_page_rejects_ad_length_clip_from_generic_extractor(monkeypatch, tmp_path, extractor_key):
+    # A page whose first <video> tag is a 5 s banner ad: the real player sits in an iframe.
+    _fake_ytdlp_page_download(monkeypatch, tmp_path, extractor_key, duration_s=5.1)
+
+    res = await media._try_ytdlp_on_page("https://site.example/watch/1", "UA")
+
+    assert res is None
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_ytdlp_page_keeps_short_clip_from_dedicated_extractor(monkeypatch, tmp_path):
+    _fake_ytdlp_page_download(monkeypatch, tmp_path, "YoutubeTab", duration_s=20.0)
+
+    res = await media._try_ytdlp_on_page("https://site.example/shorts/1", "UA")
+
+    assert res is not None
+    assert [p.suffix for p in tmp_path.iterdir()] == [".mp4"]
+
+
+@pytest.mark.asyncio
+async def test_ytdlp_page_keeps_full_length_video_from_generic_extractor(monkeypatch, tmp_path):
+    _fake_ytdlp_page_download(monkeypatch, tmp_path, "HTML5MediaEmbed", duration_s=2168.0)
+
+    res = await media._try_ytdlp_on_page("https://site.example/watch/1", "UA")
+
+    assert res is not None
+    assert [p.suffix for p in tmp_path.iterdir()] == [".mp4"]

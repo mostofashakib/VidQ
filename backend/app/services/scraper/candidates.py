@@ -31,7 +31,7 @@ from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
-from app.services.scraper.media import _DIRECT_VIDEO_EXTENSIONS, _is_ad_video_url
+from app.services.scraper.media import AD_MAX_SECONDS, _DIRECT_VIDEO_EXTENSIONS, _is_ad_video_url
 
 # Class/id words that mark ad containers (matched as whole words).
 _AD_MARKERS = frozenset({
@@ -46,8 +46,7 @@ _PREVIEW_PATH_RE = re.compile(r"(?<![a-z])(preview|trailer|teaser|thumb|tmb|samp
 _VIDEO_ID_RE = re.compile(r"^\d{4,}$")
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
-# Pre-rolls and outstream ads run up to a minute.
-_AD_MAX_SECONDS = 60
+_AD_MAX_SECONDS = AD_MAX_SECONDS
 MIN_FULL_VIDEO_SECONDS = _AD_MAX_SECONDS
 # A download shorter than this share of the expected length is not the video.
 _MIN_EXPECTED_SHARE = 0.5
