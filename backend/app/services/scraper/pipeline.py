@@ -8,7 +8,6 @@ import re
 import threading
 import uuid
 from collections.abc import Callable
-from types import SimpleNamespace
 from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
@@ -141,36 +140,6 @@ async def _vet_media_urls(
     for skipped_url, reason in vetting.skipped:
         logger.info(f"Skipping trailer or preview ({reason}): {skipped_url[:80]}")
     return rejected, to_try, vetting
-
-
-async def _relaunch_offscreen_patchright(
-    playwright_instance,
-    settings,
-    browser,
-    user_agent: str,
-) -> tuple | None:
-    """Retry with off-screen Chrome when headless Patchright fails Cloudflare."""
-    if browser.provider_name != "patchright" or not getattr(settings, "browser_headless", True):
-        return None
-    offscreen_settings = SimpleNamespace(
-        browser_provider="patchright",
-        browser_headless=False,
-        agent_browser_command=getattr(settings, "agent_browser_command", "agent-browser"),
-    )
-    try:
-        new_browser = await launch_browser(
-            playwright_instance, offscreen_settings, user_agent, HEADLESS_OPTIONS
-        )
-    except Exception as exc:
-        logger.debug(f"Off-screen Patchright relaunch unavailable: {exc}")
-        return None
-    if new_browser.provider_name != "patchright":
-        await new_browser.close()
-        return None
-    await browser.close()
-    native_ua = await new_browser.native_user_agent()
-    logger.info("Fast Pass: switched to off-screen Patchright Chrome after headless CF challenge.")
-    return new_browser, native_ua
 
 
 async def _open_context(browser, **kwargs):
@@ -526,28 +495,6 @@ async def run_extraction(
 
                 # 3. Run click-based bypass steps (auto-wait → DOM click → LLM → heuristics)
                 cf_ok = await _bypass_cloudflare(page, llm_manager)
-                if not cf_ok:
-                    upgraded = await _relaunch_offscreen_patchright(p, _settings, browser, user_agent)
-                    if upgraded:
-                        try:
-                            await context.close()
-                        except Exception:
-                            pass
-                        browser, user_agent = upgraded
-                        context = await _open_context(
-                            browser,
-                            user_agent=user_agent,
-                            timezone_id="America/New_York",
-                            viewport={"width": 1920, "height": 1080},
-                        )
-                        page = await context.new_page()
-                        _attach_listeners(page)
-                        await _safe_goto(page, url)
-                        await asyncio.sleep(random.uniform(1.5, 2.5))
-                        cf_ok = (
-                            not await _is_cloudflare_challenge(page)
-                            or await _bypass_cloudflare(page, llm_manager)
-                        )
                 if not cf_ok:
                     logger.warning("Fast Pass: CF challenge persists after rotate + bypass — continuing anyway.")
                 await asyncio.sleep(random.uniform(1.0, 2.0))
