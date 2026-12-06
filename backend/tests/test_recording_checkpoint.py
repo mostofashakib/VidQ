@@ -169,3 +169,24 @@ def test_queue_reconcile_and_resume_endpoint(client, tmp_path, monkeypatch):
         assert updated_manifest["checkpoint_key"] == compute_recording_checkpoint_key(url)
     finally:
         settings.temp_storage_dir = orig_temp
+
+
+def test_deferred_checkpoint_writes_nothing_until_segment_saved(tmp_path):
+    storage = tmp_path / "temp_storage"
+    storage.mkdir()
+    url = "https://stream.example/watch/long-deferred"
+    ckpt_dir, manifest, resumed = prepare_recording_checkpoint(
+        temp_storage_dir=str(storage),
+        url=url,
+        job_id="job-defer-1",
+        ttl_seconds=3600,
+        create_if_missing=False,
+    )
+    assert resumed is False
+    assert not ckpt_dir.exists()
+
+    seg0 = _make_sample_mp4(ckpt_dir / "segments" / "seg_0000.mp4", duration_s=2.0)
+    append_recording_segment(
+        ckpt_dir, manifest, segment_path=seg0, start_s=0.0, end_s=1800.0, duration_s=1800.0, ttl_seconds=3600
+    )
+    assert (ckpt_dir / "manifest.json").is_file()

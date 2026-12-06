@@ -84,13 +84,27 @@ def _scripts(html: str) -> list[str]:
 
 
 def _is_media_path(url: str) -> bool:
-    return urlparse(url).path.lower().endswith(_MEDIA_SUFFIXES)
+    return urlparse(url).path.rstrip("/").lower().endswith(_MEDIA_SUFFIXES)
+
+
+_TRACKING_KEY_RE = re.compile(
+    r"(?:event_reporting|tracking|stats|analytics|pixel|beacon)\w*\s*[:=]\s*$",
+    re.I,
+)
 
 
 def _media_urls_in_text(text: str, base_url: str) -> list[str]:
-    """Quoted media URLs in script or JSON text, absolute, without ads or repeats."""
+    """Quoted media URLs in script or JSON text, absolute, without ads, tracking pixels, or repeats."""
+    cleaned = text.replace("\\/", "/")
     found: dict[str, None] = {}
-    for raw in _QUOTED_RE.findall(text.replace("\\/", "/")):
+    for m in _QUOTED_RE.finditer(cleaned):
+        raw = m.group(1)
+        raw_clean = raw.strip().lower()
+        if not raw_clean or raw_clean in _MEDIA_SUFFIXES or raw_clean.lstrip("/") in _MEDIA_SUFFIXES:
+            continue
+        prefix = cleaned[max(0, m.start() - 48) : m.start()]
+        if _TRACKING_KEY_RE.search(prefix):
+            continue
         url = urljoin(base_url, raw)
         if url.startswith("http") and _is_media_path(url) and not _is_ad_video_url(url):
             found.setdefault(url)

@@ -3,6 +3,8 @@ import logging
 import os
 import re
 import subprocess
+import sys
+import time
 import uuid
 from urllib.parse import urlparse, urljoin
 
@@ -25,6 +27,7 @@ _YTDLP_GENERIC_EXTRACTORS = frozenset({"Generic", "HTML5MediaEmbed"})
 
 _AD_DOMAINS = frozenset([
     'tsyndicate.com', 'svacdn.tsyndicate.com', 'saawsedge.com', 'sacdnssedge.com', 'strpst.com', 'whitetrafsa.com',
+    'mmcdn.com', 'bkcdn.net', 'bxcdn.net', 'justservingfiles.net', 'routr.link', 'tybacogytygogi.com', 'twinrdengine.com', 'adtng.com', 'setcache.com',
     'doubleclick.net', 'googlesyndication.com',
     'adnxs.com', 'advertising.com', 'adsrvr.org',
     'adcolony.com', 'inmobi.com', 'rubiconproject.com',
@@ -35,7 +38,7 @@ _AD_DOMAINS = frozenset([
 # Matches ad-size dimension patterns in URL paths: 440x250, 320x240, 160x90, etc.
 _AD_SIZE_RE = re.compile(r'\b\d{2,3}x\d{2,3}\b')
 _AD_FRAME_RE = re.compile(
-    r'(?:^|[/.])(?:creative|ad|ads|adserver|banner|popunder|exo|exoclick|trafficjunky|juicyads)\b|/widgets?/|/sa-ext-vid/|campaignId=',
+    r'(?:^|[/.])(?:creative|ad|ads|adserver|banner|popunder|exo|exoclick|trafficjunky|juicyads)\b|/widgets?/|/sa-ext-vid/|/roomad/|/su\.php\b|[?&]ss=[^&]*in-?player|/(?:preroll|midroll|vast|vpaid)\b|campaignId=',
     re.I,
 )
 
@@ -84,11 +87,14 @@ def is_ad_video_entry(
             or "preview." in path
             or "teaser" in path
             or "/sa-ext-vid/" in path
+            or "/roomad/" in path
         ):
             return True
     if container:
         low_c = container.lower()
-        if any(w in low_c for w in ("thumb", "related", "preview", "teaser", "promo", "banner", "exo", "root--")):
+        if any(w in low_c for w in ("thumb", "related", "preview", "teaser", "promo", "banner", "exo", "root--", "vast", "outstream", "preroll")):
+            return True
+        if set(re.findall(r"[a-z0-9]+", low_c)) & {"ad", "ads", "advert", "advertisement", "sponsor"}:
             return True
     if muted and width > 0 and height > 0 and area < 120_000 and (width <= 360 or height <= 280):
         return True
@@ -285,6 +291,81 @@ def _parse_ffmpeg_time_s(value: str) -> float | None:
         return None
 
 
+def _ytdlp_exe() -> list[str]:
+    """Invoke yt-dlp from the active Python environment regardless of PATH."""
+    return [sys.executable, "-m", "yt_dlp"]
+
+
+def _cleanup_partial_download(out_path: str) -> None:
+    """Remove abandoned output or `.part` files when a download fails or times out."""
+    for candidate in (out_path, f"{out_path}.part", f"{out_path}.ytdl"):
+        if os.path.exists(candidate):
+            try:
+                os.remove(candidate)
+            except OSError:
+                pass
+
+
+def _partial_output_bytes(out_path: str) -> int:
+    total = 0
+    for candidate in (out_path, f"{out_path}.part"):
+        try:
+            if os.path.exists(candidate):
+                total += os.path.getsize(candidate)
+        except OSError:
+            pass
+    return total
+
+
+async def _wait_with_activity_timeout(
+    proc: Any,
+    run_coro: Any,
+    out_path: str,
+    last_activity: list[float],
+    min_timeout_s: float,
+    stall_timeout_s: float = 120.0,
+) -> bool:
+    """Wait for download task, extending deadline while bytes or progress actively stream."""
+    task = asyncio.create_task(run_coro)
+    start_ts = time.monotonic()
+    last_size = _partial_output_bytes(out_path)
+    hard_cap_s = max(float(min_timeout_s), 21600.0)
+    next_wait = float(min_timeout_s)
+    try:
+        while not task.done():
+            async def _step():
+                return await asyncio.shield(task)
+
+            try:
+                await asyncio.wait_for(_step(), timeout=next_wait)
+                return True
+            except asyncio.TimeoutError:
+                now = time.monotonic()
+                cur_size = _partial_output_bytes(out_path)
+                if cur_size > last_size:
+                    last_size = cur_size
+                    last_activity[0] = now
+                idle_s = now - last_activity[0]
+                elapsed_s = now - start_ts
+                has_real_progress = cur_size > 0 or (last_activity[0] - start_ts) > 1.0
+                if has_real_progress and idle_s < stall_timeout_s and elapsed_s < hard_cap_s:
+                    next_wait = min(30.0, stall_timeout_s)
+                    continue
+                proc.kill()
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+                return False
+        await task
+        return True
+    except asyncio.CancelledError:
+        proc.kill()
+        task.cancel()
+        raise
+
+
 def _finalize_downloaded_mp4(out_path: str, label: str) -> str | None:
     """Normalize quality, validate MP4 container, and return serving URL or None."""
     if not os.path.exists(out_path) or os.path.getsize(out_path) <= 10_000:
@@ -321,6 +402,7 @@ async def _stream_ffmpeg_download(
     duration_ref = [total_duration_s if total_duration_s and total_duration_s > 0 else None]
     last_time_s = [0.0]
     last_pct = [-1]
+    last_activity = [time.monotonic()]
 
     def _emit_pct(pct: int) -> None:
         if progress_callback and pct != last_pct[0]:
@@ -337,6 +419,7 @@ async def _stream_ffmpeg_download(
             chunk = await proc.stderr.read(4096)
             if not chunk:
                 break
+            last_activity[0] = time.monotonic()
             stderr_chunks.append(chunk)
             if duration_ref[0] is None:
                 buf += chunk.decode(errors="replace")
@@ -351,6 +434,7 @@ async def _stream_ffmpeg_download(
             line = await proc.stdout.readline()
             if not line:
                 break
+            last_activity[0] = time.monotonic()
             line_str = line.decode(errors="replace").strip()
             if line_str.startswith("out_time="):
                 current_s = _parse_ffmpeg_time_s(line_str[len("out_time="):])
@@ -364,11 +448,12 @@ async def _stream_ffmpeg_download(
 
     if progress_callback:
         _emit_pct(0)
-    try:
-        await asyncio.wait_for(_run_and_wait(), timeout=timeout_s)
-    except asyncio.TimeoutError:
-        proc.kill()
-        logger.warning(f"{label} timed out ({timeout_s:.0f}s)")
+    completed = await _wait_with_activity_timeout(
+        proc, _run_and_wait(), out_path, last_activity, min_timeout_s=timeout_s
+    )
+    if not completed:
+        logger.warning(f"{label} timed out after stall ({timeout_s:.0f}s budget)")
+        _cleanup_partial_download(out_path)
         return None
 
     if proc.returncode == 0:
@@ -376,6 +461,7 @@ async def _stream_ffmpeg_download(
         if url:
             _emit_pct(100)
             return url
+    _cleanup_partial_download(out_path)
     err_tail = b"".join(stderr_chunks).decode(errors="replace")[-300:]
     logger.warning(f"{label} failed (rc={proc.returncode}): {err_tail}")
     return None
@@ -390,7 +476,11 @@ async def _stream_ytdlp_download(
     quiet_unsupported: bool = False,
 ) -> str | None:
     """Run yt-dlp download with `--newline`, streaming percentage progress."""
-    full_cmd = [cmd[0], "--newline", *cmd[1:]]
+    base_cmd = [*_ytdlp_exe(), *cmd[1:]] if cmd and cmd[0] == "yt-dlp" else list(cmd)
+    full_cmd = [*base_cmd, "--newline"]
+    # Keep positional options before URL (cmd[-1]) cleanly
+    if base_cmd and not base_cmd[-1].startswith("-"):
+        full_cmd = [*base_cmd[:-1], "--newline", base_cmd[-1]]
     proc = await asyncio.create_subprocess_exec(
         *full_cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -398,6 +488,7 @@ async def _stream_ytdlp_download(
     )
     stderr_chunks: list[bytes] = []
     last_pct = [-1]
+    last_activity = [time.monotonic()]
 
     def _emit_pct(pct: int) -> None:
         if progress_callback and pct != last_pct[0]:
@@ -409,6 +500,7 @@ async def _stream_ytdlp_download(
             line = await proc.stdout.readline()
             if not line:
                 break
+            last_activity[0] = time.monotonic()
             if progress_callback:
                 m = _YTDLP_PCT_RE.search(line.decode(errors="replace"))
                 if m:
@@ -419,6 +511,7 @@ async def _stream_ytdlp_download(
             chunk = await proc.stderr.read(4096)
             if not chunk:
                 break
+            last_activity[0] = time.monotonic()
             stderr_chunks.append(chunk)
 
     async def _run_and_wait() -> None:
@@ -427,11 +520,12 @@ async def _stream_ytdlp_download(
 
     if progress_callback:
         _emit_pct(0)
-    try:
-        await asyncio.wait_for(_run_and_wait(), timeout=timeout_s)
-    except asyncio.TimeoutError:
-        proc.kill()
-        logger.warning(f"{label} timed out ({timeout_s:.0f}s)")
+    completed = await _wait_with_activity_timeout(
+        proc, _run_and_wait(), out_path, last_activity, min_timeout_s=timeout_s
+    )
+    if not completed:
+        logger.warning(f"{label} timed out after stall ({timeout_s:.0f}s budget)")
+        _cleanup_partial_download(out_path)
         return None
 
     if proc.returncode == 0:
@@ -439,6 +533,7 @@ async def _stream_ytdlp_download(
         if url:
             _emit_pct(100)
             return url
+    _cleanup_partial_download(out_path)
     stderr_text = b"".join(stderr_chunks).decode(errors="replace")
     if quiet_unsupported and ("Unsupported URL" in stderr_text or "Unable to extract" in stderr_text):
         logger.debug(f"yt-dlp: site not supported or no video found ({cmd[-1][:60]})")
@@ -524,6 +619,83 @@ def _remove_quietly(path: str) -> None:
         pass
 
 
+async def _download_http_direct(
+    video_url: str,
+    referer: str,
+    user_agent: str,
+    out_path: str,
+    progress_callback=None,
+) -> str | None:
+    """Stream a direct non-manifest HTTP video file sequentially, resuming via Range on drops."""
+    base_headers = {"Referer": referer}
+    if user_agent:
+        base_headers["User-Agent"] = user_agent
+    part_path = f"{out_path}.part"
+    downloaded = 0
+    total_bytes = 0
+    last_pct = -1
+    if progress_callback:
+        progress_callback(0)
+
+    try:
+        timeout = httpx.Timeout(connect=15.0, read=90.0, write=30.0, pool=15.0)
+        async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
+            for attempt in range(4):
+                headers = dict(base_headers)
+                mode = "wb"
+                if downloaded > 0:
+                    headers["Range"] = f"bytes={downloaded}-"
+                    mode = "ab"
+                try:
+                    async with client.stream("GET", video_url, headers=headers) as resp:
+                        if resp.status_code >= 400:
+                            break
+                        ct = (resp.headers.get("content-type") or "").lower().split(";")[0].strip()
+                        if ct and not (ct.startswith("video/") or ct == "application/octet-stream"):
+                            logger.debug(f"HTTP direct download skipped non-video content-type={ct!r}")
+                            _cleanup_partial_download(out_path)
+                            return None
+                        if attempt == 0:
+                            total_bytes = int(resp.headers.get("content-length") or 0)
+                        elif resp.status_code == 200:
+                            # Server ignored Range header; restart cleanly at 0
+                            downloaded = 0
+                            mode = "wb"
+                        with open(part_path, mode) as f:
+                            async for chunk in resp.aiter_bytes(262_144):
+                                f.write(chunk)
+                                downloaded += len(chunk)
+                                if progress_callback and total_bytes > 0:
+                                    pct = min(99, max(0, int(downloaded * 100 / total_bytes)))
+                                    if pct != last_pct:
+                                        last_pct = pct
+                                        progress_callback(pct)
+                    if total_bytes <= 0 or downloaded >= total_bytes:
+                        break
+                except (httpx.ReadTimeout, httpx.RemoteProtocolError, httpx.ConnectError) as net_exc:
+                    if downloaded <= 0 or attempt == 3:
+                        raise
+                    logger.info(
+                        f"HTTP direct download resumed after disconnect ({downloaded // 1024}KB): {net_exc}"
+                    )
+                    await asyncio.sleep(1.5)
+        if not os.path.exists(part_path) or os.path.getsize(part_path) <= 10_000:
+            _cleanup_partial_download(out_path)
+            return None
+        if total_bytes > 0 and downloaded < total_bytes:
+            _cleanup_partial_download(out_path)
+            return None
+        os.replace(part_path, out_path)
+        url = _finalize_downloaded_mp4(out_path, "HTTP direct download")
+        if url and progress_callback:
+            progress_callback(100)
+        return url
+    except Exception as exc:
+        logger.debug(f"HTTP direct download failed: {exc}")
+        _cleanup_partial_download(out_path)
+        return None
+
+
 async def _download_embed_video(
     video_url: str,
     referer: str,
@@ -532,7 +704,7 @@ async def _download_embed_video(
     progress_callback=None,
 ) -> str | None:
     """
-    Download a direct embed video using ffmpeg (mp4/webm/m3u8) with yt-dlp fallback.
+    Download a direct embed video using ffmpeg (mp4/webm/m3u8) with HTTP stream & yt-dlp fallbacks.
     Each attempt gets timeout_s plus the video's length so paced CDNs are not cut off.
     Returns a localhost URL or None on failure.
     """
@@ -540,6 +712,17 @@ async def _download_embed_video(
     os.makedirs(storage, exist_ok=True)
     length = await asyncio.to_thread(probe_remote_duration, video_url, referer, user_agent)
     budget_s = _download_budget_s(timeout_s, length)
+
+    v_lower = video_url.lower()
+    r_path = urlparse(video_url).path.rstrip("/").lower()
+    is_manifest = r_path.endswith((".m3u8", ".mpd")) or "m3u8" in v_lower
+    if length is None and not is_manifest:
+        out_path = os.path.join(storage, f"{uuid.uuid4().hex}.mp4")
+        direct_url = await _download_http_direct(
+            video_url, referer, user_agent, out_path, progress_callback=progress_callback
+        )
+        if direct_url:
+            return direct_url
 
     ffmpeg_exe = None
     try:

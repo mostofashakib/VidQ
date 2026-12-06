@@ -102,9 +102,14 @@ def prepare_recording_checkpoint(
     referer: Optional[str] = None,
     title_hint: Optional[str] = None,
     thumbnail_hint: Optional[str] = None,
+    create_if_missing: bool = True,
     now: Optional[float] = None,
 ) -> tuple[Path, dict[str, Any], bool]:
-    """Create or resume a non-stale recording checkpoint directory."""
+    """Load an existing non-stale recording checkpoint or prepare a fresh manifest.
+
+    When ``create_if_missing`` is False, nothing is written to disk until the
+    first 30-minute segment is actually flushed via ``append_recording_segment``.
+    """
     current_time = now if now is not None else time.time()
     checkpoint_key = compute_recording_checkpoint_key(url)
     ckpt_dir = checkpoint_dir_for(temp_storage_dir, checkpoint_key)
@@ -132,8 +137,6 @@ def prepare_recording_checkpoint(
             return ckpt_dir, existing, True
 
     remove_checkpoint(ckpt_dir)
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-    (ckpt_dir / "segments").mkdir(parents=True, exist_ok=True)
     manifest: dict[str, Any] = {
         "kind": "recording",
         "checkpoint_key": checkpoint_key,
@@ -153,7 +156,10 @@ def prepare_recording_checkpoint(
         "updated_at": current_time,
         "expires_at": current_time + ttl_seconds,
     }
-    write_manifest_atomic(ckpt_dir, manifest)
+    if create_if_missing:
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        (ckpt_dir / "segments").mkdir(parents=True, exist_ok=True)
+        write_manifest_atomic(ckpt_dir, manifest)
     return ckpt_dir, manifest, False
 
 
@@ -262,7 +268,7 @@ async def seek_video_to_checkpoint(
     main_selector: str,
     resume_from_s: float,
 ) -> float | None:
-    """Seek the active player cleanly to `resume_from_s` when continuing from a checkpoint."""
+    """Seek active player cleanly to `resume_from_s`; returns achieved timestamp or None if seek failed."""
     if resume_from_s <= 2.0:
         return None
     try:
@@ -285,11 +291,18 @@ async def seek_video_to_checkpoint(
             return Number.isFinite(v.currentTime) ? v.currentTime : null;
         }}''')
         if achieved is not None:
+            achieved_f = float(achieved)
+            if abs(achieved_f - resume_from_s) > 30.0:
+                logger.warning(
+                    f"[Checkpoint] Player rejected seek to {resume_from_s:.1f}s (stayed at {achieved_f:.1f}s); "
+                    "re-recording from start to avoid duplicate footage."
+                )
+                return None
             logger.info(
-                f"[Checkpoint] Resumed player playback at ct={float(achieved):.2f}s "
+                f"[Checkpoint] Resumed player playback at ct={achieved_f:.2f}s "
                 f"(checkpoint target={resume_from_s:.2f}s)."
             )
-            return float(achieved)
+            return achieved_f
     except Exception as exc:
         logger.warning(f"[Checkpoint] Seek to {resume_from_s:.1f}s failed: {exc}")
     return None

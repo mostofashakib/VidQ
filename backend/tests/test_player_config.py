@@ -309,3 +309,18 @@ async def test_find_player_streams_blocks_private_ip_targets_in_encoded_facades(
 
     assert found.streams == []
     assert [url for url, _ in seen] == [PAGE]
+
+
+def test_player_sources_reads_trailing_slash_mp4_and_skips_tracking_and_postfix():
+    html = """
+    <script>
+      var flashvars = {
+        event_reporting2: 'https://cdn.example/get_file/1/stats/video.mp4/?v-acctoken=bad',
+        video_url: 'https://cdn.example/get_file/1/real/video.mp4/?v-acctoken=good',
+        postfix: '.mp4'
+      };
+    </script>
+    """
+    assert player_sources(html, PAGE) == [
+        "https://cdn.example/get_file/1/real/video.mp4/?v-acctoken=good"
+    ]

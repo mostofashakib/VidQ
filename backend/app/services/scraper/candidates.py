@@ -252,7 +252,7 @@ def _is_media_file(url: str, declared_type: str = "") -> bool:
     declared_type = declared_type.lower()
     return (
         declared_type.startswith("video/") or "mpegurl" in declared_type
-        or urlparse(url).path.lower().endswith(_MEDIA_PATH_SUFFIXES)
+        or urlparse(url).path.rstrip("/").lower().endswith(_MEDIA_PATH_SUFFIXES)
     )
 
 
@@ -315,13 +315,19 @@ def has_trailer_cue(url: str, label: str = "", container: str = "") -> bool:
 
 
 def _is_ad_element(el: VideoElement) -> bool:
-    return bool(_words(el.container) & _AD_MARKERS)
+    if _words(el.container) & _AD_MARKERS:
+        return True
+    return bool(el.src and _is_ad_video_url(el.src))
 
 
 def main_element(elements: list[VideoElement]) -> VideoElement | None:
-    """The largest <video> outside any ad container."""
+    """The largest non-ad <video>, preferring elements that already have a media source."""
     non_ad = [el for el in elements if not _is_ad_element(el)]
-    return max(non_ad, key=lambda el: el.area) if non_ad else None
+    if not non_ad:
+        return None
+    with_src = [el for el in non_ad if el.src and not el.src.startswith("data:")]
+    pool = with_src or non_ad
+    return max(pool, key=lambda el: el.area)
 
 
 def _is_preview_element(el: VideoElement) -> bool:
