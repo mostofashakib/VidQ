@@ -258,8 +258,8 @@ async def test_the_llm_reasons_only_after_a_click_failed_to_start_playback():
         mock_cu.click_by_selector = AsyncMock(return_value=True)
         mock_cu_cls.return_value = mock_cu
 
-        # Cycle 2 replays the cached click; cycle 3 asks the LLM again.
-        await graph.run(PlaybackState(page=mock_page, llm_manager=mock_llm, max_attempts=3))
+        # Cycle 1 uses fast think=False; failed click is not cached, so cycle 2 re-evaluates with think=True.
+        await graph.run(PlaybackState(page=mock_page, llm_manager=mock_llm, max_attempts=2))
 
     assert [call.kwargs.get("think") for call in mock_llm.execute.call_args_list] == [False, True]
 
@@ -387,3 +387,126 @@ def test_parse_vision_plan_handles_modern_and_legacy_payloads():
     assert legacy["action_type"] == "click"
     assert legacy["pixel_x"] == 100
     assert legacy["pixel_y"] == 200
+
+    hover_plan = parse_vision_plan({"action_type": "hover", "pixel_x": 640, "pixel_y": 360, "reason": "Show bar"})
+    assert hover_plan["action_type"] == "hover"
+    assert (hover_plan["pixel_x"], hover_plan["pixel_y"]) == (640, 360)
+
+    key_plan = parse_vision_plan({"action_type": "key_press", "action_selector": "Escape", "reason": "Close modal"})
+    assert key_plan["action_type"] == "key_press"
+    assert key_plan["key"] == "Escape"
+
+    back_plan = parse_vision_plan({"action_type": "back", "reason": "Ad redirect"})
+    assert back_plan["action_type"] == "back"
+
+
+@pytest.mark.asyncio
+async def test_eyes_and_hands_reobserves_every_popup_and_uses_hover_key_click():
+    """Unexpected popups or overlays always re-trigger Vision observation instead of blind re-click loops."""
+    mock_page = MagicMock()
+    mock_page.viewport_size = {"width": 1920, "height": 1080}
+    mock_page.url = "https://site.example/v/3"
+    mock_page.frames = [mock_page]
+    mock_page.content = AsyncMock(return_value="<html><body><video></video></body></html>")
+
+    play_state = {"playing": False}
+    mock_llm = MagicMock()
+    mock_llm.execute = AsyncMock(side_effect=[
+        {"page_state": "ad_or_overlay", "action_type": "hover", "pixel_x": 500, "pixel_y": 400, "reason": "Hover player"},
+        {"page_state": "ad_or_overlay", "action_type": "click", "pixel_x": 1120, "pixel_y": 220, "reason": "Close ad X"},
+        {"page_state": "paused_player", "action_type": "click", "pixel_x": 960, "pixel_y": 540, "reason": "Click Play"},
+    ])
+
+    async def is_playing(_p):
+        return play_state["playing"]
+
+    graph = PlaybackGraph(
+        is_playing_fn=is_playing,
+        pre_pass_fn=None,
+        force_play_js_fn=AsyncMock(return_value=False),
+        try_direct_play_fn=None,
+        media_session_fn=AsyncMock(return_value=False),
+        request_fullscreen_fn=AsyncMock(),
+        skip_fullscreen=True,
+    )
+
+    with patch("app.services.scraper.playback_graph.ComputerUse") as mock_cu_cls, \
+            patch("app.services.scraper.playback_graph.asyncio.sleep", new=AsyncMock()):
+        mock_cu = MagicMock()
+        mock_cu.screenshot = AsyncMock(return_value=b"fake-jpeg")
+        mock_cu.aria_snapshot = AsyncMock(return_value="")
+        mock_cu.aria_snapshot_for_frame = AsyncMock(return_value="")
+        mock_cu.hover_at_pixel = AsyncMock(return_value=True)
+        mock_cu.find_play_by_pixel = AsyncMock()
+
+        async def hand_click(x, y):
+            # Step 2 dismisses overlay at (1120, 220); Step 3 clicks play at (960, 540).
+            if (x, y) == (960, 540):
+                play_state["playing"] = True
+            return True
+
+        mock_cu.click_at_pixel = AsyncMock(side_effect=hand_click)
+        mock_cu_cls.return_value = mock_cu
+
+        result = await graph.run(PlaybackState(page=mock_page, llm_manager=mock_llm, max_attempts=4))
+
+    assert result is True
+    assert mock_llm.execute.call_count == 3
+    mock_cu.hover_at_pixel.assert_awaited_once_with(500, 400)
+    assert mock_cu.click_at_pixel.await_args_list == [((1120, 220),), ((960, 540),)]
+    mock_cu.find_play_by_pixel.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_playback_graph_rejects_repeated_failed_pixel_and_forces_think():
+    """Repeating a pixel click that had zero effect triggers immediate think=True re-plan."""
+    mock_page = MagicMock()
+    mock_page.viewport_size = {"width": 1920, "height": 1080}
+    mock_page.url = "https://site.example/v/4"
+    mock_page.frames = [mock_page]
+    mock_page.content = AsyncMock(return_value="<html><body><video></video></body></html>")
+
+    play_state = {"playing": False}
+    mock_llm = MagicMock()
+    mock_llm.execute = AsyncMock(side_effect=[
+        # Attempt 1: dead click on badge (1354, 826) -> fails
+        {"page_state": "ad_or_overlay", "action_type": "click", "pixel_x": 1354, "pixel_y": 826, "reason": "Click ad badge"},
+        # Attempt 2 initial: repeats (1354, 826) -> rejected without clicking!
+        {"page_state": "ad_or_overlay", "action_type": "click", "pixel_x": 1354, "pixel_y": 826, "reason": "Click ad badge"},
+        # Attempt 2 re-query (think=True): chooses real Play button (250, 789) -> succeeds
+        {"page_state": "paused_player", "action_type": "click", "pixel_x": 250, "pixel_y": 789, "reason": "Click Play"},
+    ])
+
+    async def is_playing(_p):
+        return play_state["playing"]
+
+    graph = PlaybackGraph(
+        is_playing_fn=is_playing,
+        pre_pass_fn=None,
+        force_play_js_fn=AsyncMock(return_value=False),
+        try_direct_play_fn=None,
+        media_session_fn=AsyncMock(return_value=False),
+        request_fullscreen_fn=AsyncMock(),
+        skip_fullscreen=True,
+    )
+
+    with patch("app.services.scraper.playback_graph.ComputerUse") as mock_cu_cls, \
+            patch("app.services.scraper.playback_graph.asyncio.sleep", new=AsyncMock()):
+        mock_cu = MagicMock()
+        mock_cu.screenshot = AsyncMock(return_value=b"fake-jpeg")
+        mock_cu.aria_snapshot = AsyncMock(return_value="")
+        mock_cu.aria_snapshot_for_frame = AsyncMock(return_value="")
+
+        async def hand_click(x, y):
+            if (x, y) == (250, 789):
+                play_state["playing"] = True
+            return True
+
+        mock_cu.click_at_pixel = AsyncMock(side_effect=hand_click)
+        mock_cu_cls.return_value = mock_cu
+
+        result = await graph.run(PlaybackState(page=mock_page, llm_manager=mock_llm, max_attempts=3))
+
+    assert result is True
+    assert mock_cu.click_at_pixel.await_args_list == [((1354, 826),), ((250, 789),)]
+    assert [call.kwargs.get("think") for call in mock_llm.execute.call_args_list] == [False, False, True]

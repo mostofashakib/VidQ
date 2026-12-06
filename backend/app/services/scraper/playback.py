@@ -353,7 +353,7 @@ _PLAYING_JS = '''() => Array.from(document.querySelectorAll('video')).map(v => {
     }
     return {
         src: v.currentSrc || v.getAttribute('src') || '',
-        playing: (!v.paused || v.currentTime > 0.5) && !v.ended,
+        playing: !!(v.currentSrc || v.src) && v.readyState >= 2 && (!v.paused || v.currentTime > 0.5) && !v.ended,
         muted: !!v.muted,
         w: v.offsetWidth || 0,
         h: v.offsetHeight || 0,
@@ -474,17 +474,46 @@ async def _interruptible_sleep(seconds: float, cancel_event=None) -> bool:
 
 
 async def _get_main_video_selector(page, llm_selector: str | None = None) -> str:
-    """Return a CSS selector for the largest video outside any ad container."""
+    """Return a CSS selector for the largest real (non-ad) video element."""
+    page_url = getattr(page, "url", "") or ""
     if llm_selector:
         try:
-            exists = await page.evaluate(f"() => !!document.querySelector({repr(llm_selector)})")
-            if exists:
+            info = await page.evaluate(f'''() => {{
+                const v = document.querySelector({repr(llm_selector)});
+                if (!v || v.tagName !== 'VIDEO') return null;
+                let cls = '';
+                for (let n = v, d = 0; n && d < 6; n = n.parentElement, d++) {{
+                    cls += ' ' + (typeof n.className === 'string' ? n.className : '') + ' ' + (n.id || '');
+                }}
+                return {{
+                    src: v.currentSrc || v.src || '',
+                    readyState: v.readyState || 0,
+                    muted: !!v.muted,
+                    w: v.offsetWidth || 0,
+                    h: v.offsetHeight || 0,
+                    area: Math.round((v.offsetWidth || 0) * (v.offsetHeight || 0)),
+                    container: cls.trim(),
+                }};
+            }}''')
+            if (
+                isinstance(info, dict)
+                and (info.get("src") or info.get("readyState", 0) >= 1)
+                and not is_ad_video_entry(
+                    page_url,
+                    info.get("src") or "",
+                    muted=bool(info.get("muted", False)),
+                    area=int(info.get("area") or 0),
+                    width=int(info.get("w") or 0),
+                    height=int(info.get("h") or 0),
+                    container=str(info.get("container") or ""),
+                )
+            ):
                 logger.debug(f"Using LLM-provided main video selector: {llm_selector}")
                 return llm_selector
         except Exception:
             pass
 
-    elements = parse_video_elements(await page.evaluate(VIDEO_ELEMENTS_JS), page.url)
+    elements = parse_video_elements(await page.evaluate(VIDEO_ELEMENTS_JS), page_url)
     main = main_element(elements)
     if len(elements) <= 1 or not main:
         return 'video'
@@ -514,13 +543,14 @@ async def _pre_pass_unblock(page) -> int:
     clicked = await page.evaluate(r"""() => {
         let count = 0;
 
-        // ── 1. Cookie / consent banners ──────────────────────────────────
+        // ── 1. Cookie / consent / age-confirmation banners ────────────────
         const consentPhrases = [
             'accept all', 'accept cookies', 'i accept', 'accept', 'agree to all',
             'agree', 'got it', 'ok', 'allow all', 'allow cookies',
             'consent', 'i understand', 'understood',
+            'continue', 'enter', 'enter site', 'i am 18', 'yes, i am 18', '18+',
         ];
-        const consentContainerRe = /cookie|consent|gdpr|privacy|notice|banner|popup|modal|overlay/i;
+        const consentContainerRe = /cookie|consent|gdpr|privacy|notice|banner|popup|modal|overlay|age|confirm|verify/i;
 
         const allClickable = Array.from(document.querySelectorAll(
             'button, [role="button"], a, input[type="submit"], input[type="button"]'
@@ -534,9 +564,11 @@ async def _pre_pass_unblock(page) -> int:
                 el.textContent || el.value || el.getAttribute('aria-label') || ''
             ).trim().toLowerCase();
 
-            const ownClass  = (el.className || '').toString();
-            const parentClass = (el.closest('[class]') && el.closest('[class]').className) || '';
-            const isInsideConsent = consentContainerRe.test(ownClass + ' ' + parentClass);
+            let ctxNames = (el.id || '') + ' ' + ((el.className || '').toString());
+            for (let p = el.parentElement, d = 0; p && d < 6; p = p.parentElement, d++) {
+                ctxNames += ' ' + (p.id || '') + ' ' + ((typeof p.className === 'string' ? p.className : '') || '');
+            }
+            const isInsideConsent = consentContainerRe.test(ctxNames);
 
             if (isInsideConsent && consentPhrases.some(p => text === p || text.startsWith(p))) {
                 el.click();
@@ -575,13 +607,19 @@ async def _pre_pass_unblock(page) -> int:
             }
         }
 
-        // ── 4. Age-gate / login wall "continue" buttons ──────────────────
+        // ── 4. Age-gate / "Close & Play" player overlay buttons ─────────
+        const adPlayPhraseRe = /^(?:close\s*(?:&|and)\s*play|close\s*ad(?:\s*(?:&|and)\s*play)?|skip\s*ad)$/i;
         const agePhrases = ['i am 18', '18+', 'enter site', 'continue', 'i confirm'];
         const ageContainerRe = /age.?gate|age.?verif|adult|18|mature/i;
         for (const el of allClickable) {
             const rect = el.getBoundingClientRect();
             if (rect.width === 0 || rect.height === 0) continue;
-            const text = (el.textContent || '').trim().toLowerCase();
+            const text = (el.textContent || el.value || '').trim().toLowerCase();
+            if (adPlayPhraseRe.test(text)) {
+                el.click();
+                count++;
+                continue;
+            }
             const ownClass = (el.className || '').toString();
             const parentClass = (el.closest('[class]') && el.closest('[class]').className) || '';
             if (ageContainerRe.test(ownClass + ' ' + parentClass)
@@ -667,6 +705,9 @@ async def _try_direct_play(
         '.player-play-btn',
         '#play-btn',
         '.fp-play',
+        '.fp-ui',
+        '[class*="close-and-play"]',
+        'text=Close & Play',
         '.mejs__play',
         '.video-js .vjs-play-control',
     ]
@@ -680,7 +721,7 @@ async def _try_direct_play(
                 if el and await el.is_visible():
                     for retry_index in range(1, max_click_retries + 1):
                         logger.info(f"[Agent] Clicking heuristic play selector {sel!r} ({retry_index}/{max_click_retries}).")
-                        await el.click()
+                        await el.click(timeout=3000)
                         if await _check_after_click(f"selector {sel!r}", retry_index):
                             return True
                         el = await target.query_selector(sel)
@@ -690,14 +731,16 @@ async def _try_direct_play(
             except Exception:
                 pass
         try:
-            el = await target.query_selector('video')
-            if el:
+            main_sel = await _get_main_video_selector(target)
+            el = await target.query_selector(main_sel)
+            box = await el.bounding_box() if el else None
+            if el and box and box.get("width", 0) >= 320 and box.get("height", 0) >= 180:
                 for retry_index in range(1, max_click_retries + 1):
-                    logger.info(f"[Agent] Clicking <video> element directly ({retry_index}/{max_click_retries}).")
-                    await el.click()
+                    logger.info(f"[Agent] Clicking main <video> ({main_sel}) ({retry_index}/{max_click_retries}).")
+                    await el.click(timeout=3000)
                     if await _check_after_click("<video>", retry_index):
                         return True
-                    el = await target.query_selector('video')
+                    el = await target.query_selector(main_sel)
                     if not el:
                         logger.info("[Agent] <video> element disappeared after retry.")
                         break
@@ -736,6 +779,9 @@ async def _force_play_js(page) -> bool:
     _play_js = '''async () => {
         if (typeof window.jwplayer === 'function') {
             try { window.jwplayer().play(true); } catch (_) {}
+        }
+        if (window.player_obj && typeof window.player_obj.play === 'function') {
+            try { window.player_obj.play(); } catch (_) {}
         }
         const vs = Array.from(document.querySelectorAll('video'))
             .filter(v => !(v.muted && v.offsetWidth > 0 && (v.offsetWidth * v.offsetHeight) < 120000));
@@ -836,14 +882,15 @@ async def _request_fullscreen_main_video(page) -> None:
 async def _agentic_interact(
     page,
     llm_manager,
-    max_attempts: int = 6,
+    max_attempts: int = 7,
     extract_only: bool = False,
 ) -> bool:
     """
-    Vision-guided playback/mount loop backed by PlaybackGraph (FSM).
-    Observes the current browser screenshot and live DOM/frame state via the vision
-    model so each step picks the right action (`dom_click`, `click`, `wait`,
-    `scroll`, `done`, `abort`).
+    Eyes-and-Hands playback loop backed by PlaybackGraph (FSM).
+    Uses Vision LLM (`llm_manager`) to inspect the current browser screenshot and
+    live DOM/frame state on every step and dispatches physical pointer/keyboard/
+    scroll/back tools (`ComputerUse`) whenever any obstacle (age gate, popup,
+    ad overlay, lazy facade, hidden hover bar, or paused player) appears.
 
     When `extract_only=True` (Fast Pass), mounting a non-ad <video src="http...">
     counts as success without forcing fullscreen playback.
@@ -851,18 +898,14 @@ async def _agentic_interact(
     if not llm_manager:
         return False
 
-    async def _direct_play_without_pixel_guess(target_page, max_click_retries: int = 3) -> bool:
-        # Leave coordinate pixel guessing to the vision model rather than clicking blind centers.
-        return await _try_direct_play(target_page, max_click_retries=max_click_retries, allow_pixel_fallback=False)
-
     async def _fast_pass_ready(target_page) -> bool:
         return await _is_playing(target_page) or await _has_non_ad_video(target_page)
 
     graph = PlaybackGraph(
         is_playing_fn=_is_playing,
-        pre_pass_fn=_pre_pass_unblock,
+        pre_pass_fn=None,
         force_play_js_fn=_force_play_js,
-        try_direct_play_fn=_direct_play_without_pixel_guess,
+        try_direct_play_fn=None,
         media_session_fn=_media_session_play_and_fullscreen,
         request_fullscreen_fn=_request_fullscreen_main_video,
         goal_reached_fn=_fast_pass_ready if extract_only else None,

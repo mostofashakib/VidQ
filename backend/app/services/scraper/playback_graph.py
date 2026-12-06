@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -21,13 +22,20 @@ from app.config import get_settings
 from app.services.prompts import Prompts
 from app.services.scraper.computer_use import ComputerUse
 from app.services.scraper.html import _clean_for_interaction
-from app.services.scraper.media import is_ad_frame_url
+from app.services.scraper.media import is_ad_frame_url, is_ad_video_entry
 
 logger = logging.getLogger("VideoScraper.PlaybackGraph")
 _settings = get_settings()
 
-_VALID_ACTION_TYPES = frozenset({"dom_click", "click", "wait", "scroll", "done", "abort"})
+_VALID_ACTION_TYPES = frozenset({
+    "dom_click", "click", "double_click", "hover",
+    "key_press", "scroll", "back", "wait", "done", "abort",
+})
 _FACADE_STATES = frozenset({"facade_or_embed_gate", "mirror_selection"})
+_UNBLOCKING_RE = re.compile(
+    r"\b(?:cookie|consent|accept|banner|age|gdpr|overlay|modal|popup|close|dismiss|gate|skip|ad|ads|preroll|pre-roll|countdown)\b",
+    re.I,
+)
 
 
 def _safe_int(val: Any) -> int | None:
@@ -47,11 +55,24 @@ def parse_vision_plan(result: dict[str, Any] | None) -> dict[str, Any]:
     `action_type` by inferring a click action when a target is provided.
     """
     if not isinstance(result, dict):
-        return {"page_state": "unknown", "action_type": None, "selector": None, "pixel_x": None, "pixel_y": None, "reason": "—"}
-    selector = result.get("action_selector") or None
+        return {
+            "page_state": "unknown", "action_type": None, "selector": None,
+            "pixel_x": None, "pixel_y": None, "key": None, "direction": "down", "reason": "—",
+        }
+    raw_sel = result.get("action_selector")
+    selector_str = str(raw_sel).strip() if raw_sel is not None else ""
+    if (
+        not selector_str
+        or selector_str.lower() in {"null", "none", "n/a", "nil"}
+        or "or null" in selector_str.lower()
+        or selector_str.lower().startswith("css/text")
+    ):
+        selector = None
+    else:
+        selector = selector_str
     px = _safe_int(result.get("pixel_x"))
     py = _safe_int(result.get("pixel_y"))
-    pixel_valid = px is not None and py is not None
+    pixel_valid = px is not None and py is not None and not (px <= 2 and py <= 2)
     if not pixel_valid:
         px = py = None
     reason = str(result.get("reason") or "—")
@@ -67,18 +88,70 @@ def parse_vision_plan(result: dict[str, Any] | None) -> dict[str, Any]:
     else:
         action_type = None
 
+    raw_dir = str(result.get("direction") or selector or "down").strip().lower()
+    direction = "up" if raw_dir == "up" else "down"
+    raw_key = result.get("key") or (selector if action_type == "key_press" else None)
+    key = str(raw_key).strip() if raw_key else None
+
     return {
         "page_state": page_state,
         "action_type": action_type,
         "selector": selector,
         "pixel_x": px,
         "pixel_y": py,
+        "key": key,
+        "direction": direction,
         "reason": reason,
     }
 
 
+_VISIBLE_TARGETS_JS = """() => {
+    const vw = window.innerWidth || 1920;
+    const vh = window.innerHeight || 1080;
+    const seen = new Set();
+    const out = [];
+    const nodes = Array.from(document.querySelectorAll(
+        'button, [role="button"], input[type="button"], input[type="submit"], [onclick], a, div, span'
+    ));
+    for (const el of nodes) {
+        const tag = el.tagName;
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0' || style.pointerEvents === 'none') continue;
+        const isSemantic = tag === 'BUTTON' || tag === 'INPUT' || tag === 'A'
+            || el.hasAttribute('role') || el.hasAttribute('onclick');
+        if (!isSemantic && style.cursor !== 'pointer') continue;
+        // Skip bulky wrappers when smaller leaf clickable targets exist inside
+        if ((tag === 'DIV' || tag === 'SPAN') && el.querySelector('button, a, input, [role="button"]')) continue;
+        const b = el.getBoundingClientRect();
+        if (b.width < 12 || b.height < 12 || b.width > 900 || b.height > 600) continue;
+        if (b.right <= 0 || b.bottom <= 0 || b.left >= vw || b.top >= vh) continue;
+        const cx = Math.round(b.left + b.width / 2);
+        const cy = Math.round(b.top + b.height / 2);
+        const key = `${Math.round(cx / 12)}:${Math.round(cy / 12)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const label = (
+            el.getAttribute('aria-label') || el.getAttribute('title')
+            || el.value || (el.innerText || '')
+        ).replace(/\\s+/g, ' ').trim().slice(0, 45);
+        const idHint = el.id ? `#${el.id}` : '';
+        const clsHint = typeof el.className === 'string'
+            ? el.className.trim().split(/\\s+/).slice(0, 2).map(c => '.' + c).join('')
+            : '';
+        if (!label && !idHint && !clsHint) continue;
+        out.push({
+            desc: `${tag.toLowerCase()}${idHint || clsHint}${label ? ' "' + label + '"' : ''} @ (${cx}, ${cy}) [${Math.round(b.width)}x${Math.round(b.height)}]`,
+            cy,
+            area: b.width * b.height,
+        });
+        if (out.length >= 40) break;
+    }
+    return out.slice(0, 25).map(i => i.desc);
+}"""
+
+
 async def _collect_browser_state_summary(page: Any, state: "PlaybackState") -> str:
-    """Summarize live URL, frames, <video> readiness, scroll, and prior attempt outcome."""
+    """Summarize live URL, frames, <video> readiness, visible coordinates, and prior attempt outcomes."""
     lines: list[str] = []
     page_url = getattr(page, "url", "")
     if isinstance(page_url, str) and page_url:
@@ -91,21 +164,65 @@ async def _collect_browser_state_summary(page: Any, state: "PlaybackState") -> s
     else:
         lines.append("Child frames: 0")
 
-    video_stats: list[dict[str, Any]] = []
+    feature_total = 0
+    feature_src = 0
+    feature_playing = 0
+    ad_playing = 0
     for target in frames or [page]:
+        raw_url = getattr(target, "url", "")
+        frame_url = raw_url if isinstance(raw_url, str) else ""
+        if frame_url and is_ad_frame_url(frame_url):
+            continue
         try:
             res = await target.evaluate(
-                "() => Array.from(document.querySelectorAll('video')).map(v => "
-                "({paused: !!v.paused, rs: Number(v.readyState || 0), "
-                "src: Boolean(v.currentSrc || v.src)}))"
+                "() => Array.from(document.querySelectorAll('video')).map(v => { "
+                "let cls = ''; "
+                "for (let n = v, d = 0; n && d < 8; n = n.parentElement, d++) { "
+                "cls += ' ' + (typeof n.className === 'string' ? n.className : '') + ' ' + (n.id || ''); } "
+                "return {src: v.currentSrc || v.src || '', muted: !!v.muted, paused: !!v.paused, "
+                "rs: Number(v.readyState || 0), w: v.offsetWidth || 0, h: v.offsetHeight || 0, container: cls.trim()}; })"
             )
             if isinstance(res, list):
-                video_stats.extend(item for item in res if isinstance(item, dict))
+                for item in res:
+                    if not isinstance(item, dict):
+                        continue
+                    src = str(item.get("src") or "")
+                    w = int(item.get("w") or 0)
+                    h = int(item.get("h") or 0)
+                    is_ad = is_ad_video_entry(
+                        frame_url, src,
+                        muted=bool(item.get("muted", False)),
+                        area=w * h, width=w, height=h,
+                        container=str(item.get("container") or ""),
+                    )
+                    if is_ad:
+                        if not item.get("paused"):
+                            ad_playing += 1
+                    else:
+                        feature_total += 1
+                        if src:
+                            feature_src += 1
+                        if not item.get("paused") and item.get("rs", 0) >= 2:
+                            feature_playing += 1
         except Exception:
             pass
-    playing_n = sum(1 for v in video_stats if not v.get("paused"))
-    src_n = sum(1 for v in video_stats if v.get("src"))
-    lines.append(f"Videos visible across frames: {len(video_stats)} (with_src={src_n}, playing={playing_n})")
+    lines.append(
+        f"Feature videos: {feature_total} (with_src={feature_src}, playing={feature_playing}); "
+        f"ad videos playing: {ad_playing}"
+    )
+    if ad_playing > 0 and feature_playing == 0:
+        lines.append(
+            "AD STATUS: Pre-roll ad is currently playing. If a countdown ('Ends in Xs' / 'Skip ad Xs') is shown, use action_type='wait'. Once 'Skip ad' / close is clickable, click it. Do NOT click Play/Pause while the ad is playing."
+        )
+
+    try:
+        targets = await page.evaluate(_VISIBLE_TARGETS_JS)
+        if isinstance(targets, list) and targets:
+            lines.append("VISIBLE ON-SCREEN TARGETS (label @ (x, y) [WxH]):")
+            for item in targets[:22]:
+                lines.append(f"  - {item}")
+    except Exception:
+        pass
 
     try:
         scroll_info = await page.evaluate(
@@ -117,14 +234,16 @@ async def _collect_browser_state_summary(page: Any, state: "PlaybackState") -> s
     except Exception:
         pass
 
-    if state.attempt > 1 and state.last_action_reason:
-        prev = (
-            f"Previous action: state={state.last_page_state}, "
-            f"action={state.last_action_type}, selector={state.last_selector!r}, "
-            f"popup_seen={state.popup_seen}, nav={state.nav_after_action} "
-            f"({state.last_action_reason})"
-        )
-        lines.append(prev)
+    if state.blocked_targets:
+        blocked_fmt = [
+            f"selector={s!r}" if s else f"pixel=({x}, {y})"
+            for s, x, y in state.blocked_targets[-6:]
+        ]
+        lines.append("DO NOT PICK AGAIN (already clicked with 0 effect): " + ", ".join(blocked_fmt))
+    if state.attempt_history:
+        lines.append("PRIOR ATTEMPTS (do NOT repeat failed targets):")
+        for entry in state.attempt_history[-4:]:
+            lines.append(f"  - {entry}")
     return "\n".join(lines)
 
 
@@ -189,6 +308,19 @@ class PlaybackState:
     last_pixel: tuple[int, int] | None = None
     last_action_reason: str = ""
     is_unblocking_action: bool = False
+    prev_step_unblocked: bool = False
+    attempt_history: list[str] = field(default_factory=list)
+    blocked_targets: list[tuple[str | None, int | None, int | None]] = field(default_factory=list)
+
+    def is_target_blocked(self, selector: str | None, px: int | None, py: int | None) -> bool:
+        """True if this selector or nearby pixel (<=16px) already failed with zero effect."""
+        for b_sel, bx, by in self.blocked_targets:
+            if selector and b_sel and selector == b_sel:
+                return True
+            if px is not None and py is not None and bx is not None and by is not None:
+                if abs(px - bx) <= 16 and abs(py - by) <= 16:
+                    return True
+        return False
 
     # Diagnostics
     history: list[str] = field(default_factory=list)
@@ -263,9 +395,12 @@ class PlaybackListenerScope:
         self._on_popup_handler = _on_popup
         self._on_nav_handler = _on_nav
 
-        page.on("dialog", _on_dialog)
-        page.context.on("page", _on_popup)
-        page.on("framenavigated", _on_nav)
+        if hasattr(page, "on"):
+            page.on("dialog", _on_dialog)
+            page.on("framenavigated", _on_nav)
+        ctx = getattr(page, "context", None)
+        if ctx is not None and hasattr(ctx, "on"):
+            ctx.on("page", _on_popup)
         return self
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
@@ -308,9 +443,9 @@ class PlaybackGraph:
     def __init__(
         self,
         is_playing_fn: Callable[[Any], Any],
-        pre_pass_fn: Callable[[Any], Any],
+        pre_pass_fn: Callable[[Any], Any] | None,
         force_play_js_fn: Callable[[Any], Any],
-        try_direct_play_fn: Callable[[Any, int], Any],
+        try_direct_play_fn: Callable[[Any, int], Any] | None,
         media_session_fn: Callable[[Any], Any],
         request_fullscreen_fn: Callable[[Any], Any],
         goal_reached_fn: Callable[[Any], Any] | None = None,
@@ -348,15 +483,29 @@ class PlaybackGraph:
                 if await self._confirm_goal(state, "MediaSession pre-kick"):
                     return True
 
-            # Main Agentic Cycle Loop (Attempts)
-            for attempt in range(state.max_attempts):
+            # Main Agentic Cycle Loop (Observe with Eyes -> Act with Hands -> Re-observe)
+            total_cycles = state.max_attempts
+            max_popup_bonus = 2
+            attempt = 0
+            while attempt < total_cycles:
+                state.prev_step_unblocked = bool(
+                    attempt > 0
+                    and (
+                        state.is_unblocking_action
+                        or state.popup_seen
+                        or state.ad_redirect_detected
+                        or state.last_action_type in {"hover", "scroll", "back", "key_press", "wait"}
+                    )
+                )
+                state.is_unblocking_action = False
                 state.attempt = attempt + 1
+                attempt += 1
                 state.popup_seen = False
                 state.nav_after_action = False
                 state.playing_started = False
                 state.action_triggered = False
 
-                state.record_transition("AttemptStart", f"Cycle {state.attempt}/{state.max_attempts}")
+                state.record_transition("AttemptStart", f"Cycle {state.attempt}/{total_cycles}")
 
                 # Check if goal is already satisfied at attempt entry
                 if await self.goal_reached_fn(state.page):
@@ -392,7 +541,20 @@ class PlaybackGraph:
                     break
 
                 # Step 5: Vision LLM State Diagnosis & Action Planning
+                used_fast_lookup = not (state.attempt > 1 and not state.prev_step_unblocked)
                 plan = await self.node_llm_action(state, inspection_data)
+                if (
+                    used_fast_lookup
+                    and plan
+                    and plan.get("action_type") in {"click", "double_click", "dom_click"}
+                    and state.is_target_blocked(plan.get("selector"), plan.get("pixel_x"), plan.get("pixel_y"))
+                ):
+                    logger.info(
+                        "[PlaybackGraph] Rejecting repeated blocked target %s — forcing fresh Vision reasoning.",
+                        plan.get("selector") or (plan.get("pixel_x"), plan.get("pixel_y")),
+                    )
+                    state.prev_step_unblocked = False
+                    plan = await self.node_llm_action(state, inspection_data, force_think=True)
                 action_type = plan.get("action_type") if plan else None
                 if not plan or not action_type:
                     state.record_transition("NoActionPlanned", "LLM returned no actionable plan")
@@ -406,41 +568,65 @@ class PlaybackGraph:
                 if action_type == "done":
                     if await self._confirm_goal(state, "vision done"):
                         return True
+                    state.attempt_history.append(f"Cycle {state.attempt}: done -> playback not confirmed yet")
                     continue
 
-                # Step 6: Action Execution
+                # Step 6: Action Execution (Hands)
+                state.popup_seen = False
                 acted = await self.node_execute_action(state, plan)
-                if action_type in {"wait", "scroll"}:
+                if action_type in {"wait", "scroll", "hover", "key_press", "back"}:
                     if await self._confirm_goal(state, f"vision {action_type}"):
                         return True
+                    state.attempt_history.append(
+                        f"Cycle {state.attempt}: {action_type} selector={state.last_selector!r} pixel={state.last_pixel} -> executed"
+                    )
                     continue
 
-                # Step 7: Reactive Popup / Cross-Origin Redirect Recovery (click actions only)
+                # Step 7: Unexpected Popup / Redirect Recovery (always re-inspect with Vision)
                 if state.ad_redirect_detected:
                     logger.warning("[PlaybackGraph] Cross-origin ad redirect detected — navigating back.")
                     state.ad_redirect_detected = False
-                    try:
-                        await state.page.go_back(wait_until="domcontentloaded", timeout=10000)
-                        await asyncio.sleep(1.0)
-                    except Exception:
-                        pass
+                    state.attempt_history.append(
+                        f"Cycle {state.attempt}: {action_type} selector={state.last_selector!r} pixel={state.last_pixel} -> AD REDIRECT (navigated back)"
+                    )
+                    await ComputerUse(state.page).go_back()
+                    await asyncio.sleep(0.8)
+                    if max_popup_bonus > 0:
+                        total_cycles += 1
+                        max_popup_bonus -= 1
                     continue
 
                 if acted:
                     await self.node_popup_recovery(state, plan)
                     if state.ad_redirect_detected:
-                        logger.warning("[PlaybackGraph] Cross-origin ad redirect during recovery — navigating back.")
+                        logger.warning("[PlaybackGraph] Cross-origin ad redirect during settle — navigating back.")
                         state.ad_redirect_detected = False
-                        try:
-                            await state.page.go_back(wait_until="domcontentloaded", timeout=10000)
-                            await asyncio.sleep(1.0)
-                        except Exception:
-                            pass
+                        state.attempt_history.append(
+                            f"Cycle {state.attempt}: {action_type} selector={state.last_selector!r} pixel={state.last_pixel} -> AD REDIRECT (navigated back)"
+                        )
+                        await ComputerUse(state.page).go_back()
+                        await asyncio.sleep(0.8)
                         continue
-                    if await self._confirm_goal(state, f"attempt {state.attempt} clicks"):
+                    if state.popup_seen:
+                        logger.info("[PlaybackGraph] Unexpected popup closed — re-inspecting page with Vision.")
+                        state.attempt_history.append(
+                            f"Cycle {state.attempt}: {action_type} selector={state.last_selector!r} pixel={state.last_pixel} -> POPUP OPENED & CLOSED (still paused)"
+                        )
+                        if max_popup_bonus > 0:
+                            total_cycles += 1
+                            max_popup_bonus -= 1
+                        await asyncio.sleep(0.4)
+                        continue
+                    if await self._confirm_goal(state, f"attempt {state.attempt} action"):
                         return True
 
-                # Step 8: Post-click Recovery
+                if action_type in {"click", "double_click", "dom_click"}:
+                    bx, by = state.last_pixel if state.last_pixel else (None, None)
+                    state.blocked_targets.append((state.last_selector, bx, by))
+                state.attempt_history.append(
+                    f"Cycle {state.attempt}: {action_type} selector={state.last_selector!r} pixel={state.last_pixel} -> no playback yet"
+                )
+                # Step 8: Non-UI Web API kick only (video.play()) before re-observing with Eyes
                 if await self.node_post_click_recovery(state):
                     return True
 
@@ -505,7 +691,7 @@ class PlaybackGraph:
                 state.record_transition("ReplaySuccess", f"Cached {strategy} succeeded on retry {retry_index}")
                 return True
 
-            dismissed = await self.pre_pass_fn(state.page)
+            dismissed = await self.pre_pass_fn(state.page) if self.pre_pass_fn else 0
             saw_popup = state.popup_seen
             state.popup_seen = False
             if dismissed or saw_popup:
@@ -514,27 +700,28 @@ class PlaybackGraph:
         return False
 
     async def node_pre_pass_unblock(self, state: PlaybackState) -> bool:
-        """Pre-pass dismissal of consent banners, age-gates, and overlays."""
+        """Optional legacy pre-pass; skipped when vision handles overlays cleanly."""
+        if not self.pre_pass_fn:
+            return False
         state.record_transition("PrePassUnblock", "Running pre-pass unblock")
         state.action_triggered = True
         dismissed = await self.pre_pass_fn(state.page)
         if dismissed:
-            # Smart polling: wait up to 1.5s for video playback or DOM settling
             if await poll_until_playing(state.page, self.is_playing_fn, timeout_s=1.5):
                 state.remember_strategy("pre_pass_unblock", "pre-pass unblock")
                 return True
         return False
 
     async def node_fast_heuristics(self, state: PlaybackState) -> bool:
-        """Run non-LLM fast triggers: force video.play() and direct accessibility/CSS clicks."""
-        state.record_transition("FastHeuristics", "Checking force_play_js and direct_play")
+        """Run Web API video.play() check; UI clicking stays in Eyes+Hands."""
+        state.record_transition("FastHeuristics", "Checking force_play_js")
         state.action_triggered = True
 
         if await self.force_play_js_fn(state.page):
             state.remember_strategy("force_play_js", "force video.play()")
             return True
 
-        if await self.try_direct_play_fn(state.page, max_click_retries=3):
+        if self.try_direct_play_fn and await self.try_direct_play_fn(state.page, max_click_retries=3):
             state.remember_strategy("direct_play", "accessibility/direct play")
             return True
 
@@ -582,7 +769,7 @@ class PlaybackGraph:
                         raw_html += f"\n<!-- IFRAME ({f_url[:80]}) -->\n" + f_html
                 except Exception:
                     pass
-            interact_html = _clean_for_interaction(raw_html, max_len=10000)
+            interact_html = _clean_for_interaction(raw_html, max_len=5000)
         except Exception as e:
             logger.warning(f"[PlaybackGraph] HTML capture error: {e}")
             interact_html = ""
@@ -598,7 +785,13 @@ class PlaybackGraph:
             "vp_h": vp_h,
         }
 
-    async def node_llm_action(self, state: PlaybackState, inspection: dict[str, Any]) -> dict[str, Any] | None:
+    async def node_llm_action(
+        self,
+        state: PlaybackState,
+        inspection: dict[str, Any],
+        *,
+        force_think: bool = False,
+    ) -> dict[str, Any] | None:
         """Query vision LLM for state diagnosis and the right next action."""
         state.record_transition("LLMActionPlan", f"Querying LLM (attempt {state.attempt})")
         try:
@@ -612,9 +805,8 @@ class PlaybackGraph:
                     state_summary=inspection.get("state_summary", ""),
                 ),
                 inspection["screenshot_b64"],
-                # A first pick is a lookup. Once an action fails, reasoning
-                # about the updated state is worth its extra seconds.
-                think=state.attempt > 1,
+                # Keep modal/overlay transitions fast; reason deeply when playback stalls or a target repeats.
+                think=force_think or (state.attempt > 1 and not state.prev_step_unblocked),
             )
             plan = parse_vision_plan(result)
             page_state = plan["page_state"]
@@ -629,11 +821,8 @@ class PlaybackGraph:
             state.last_pixel = (pixel_x, pixel_y) if (pixel_x is not None and pixel_y is not None) else None
             state.last_action_reason = reason
 
-            reason_ctx = f"{page_state} {reason} {selector or ''}".lower()
-            state.is_unblocking_action = any(kw in reason_ctx for kw in [
-                "cookie", "consent", "accept", "banner", "age", "gdpr",
-                "overlay", "modal", "popup", "close", "dismiss", "gate",
-            ])
+            reason_ctx = f"{page_state} {reason} {selector or ''}"
+            state.is_unblocking_action = bool(_UNBLOCKING_RE.search(reason_ctx))
 
             logger.info(
                 f"[PlaybackGraph] Vision plan: state={page_state} action={action_type} "
@@ -646,7 +835,7 @@ class PlaybackGraph:
             return None
 
     async def node_execute_action(self, state: PlaybackState, plan: dict[str, Any]) -> bool:
-        """Execute the vision-planned action (`wait`, `scroll`, `dom_click`, or `click`)."""
+        """Execute the vision-planned Hand action using mouse, keyboard, scroll, or DOM click."""
         cu = ComputerUse(state.page)
         action_type = plan.get("action_type") or "click"
         selector = plan.get("selector")
@@ -660,15 +849,56 @@ class PlaybackGraph:
             return True
 
         if action_type == "scroll":
-            state.record_transition("VisionScroll", f"Scrolling player into view — {reason}")
-            await cu.scroll("down", 450)
+            direction = plan.get("direction") or "down"
+            state.record_transition("VisionScroll", f"Scrolling {direction} — {reason}")
+            await cu.scroll(direction, 450)
             await asyncio.sleep(0.6)
             return True
 
+        if action_type == "key_press":
+            key = plan.get("key") or selector or "Escape"
+            state.record_transition("VisionKey", f"Pressing key {key!r} — {reason}")
+            state.action_triggered = True
+            await cu.press_key(key)
+            await asyncio.sleep(0.5)
+            return True
+
+        if action_type == "back":
+            state.record_transition("VisionBack", f"Navigating back — {reason}")
+            state.action_triggered = True
+            ok = await cu.go_back()
+            await asyncio.sleep(1.0)
+            return ok
+
+        if action_type == "hover":
+            state.record_transition("VisionHover", f"Hovering cursor — {reason}")
+            hovered = False
+            if pixel_x is not None and pixel_y is not None:
+                hovered = await cu.hover_at_pixel(int(pixel_x), int(pixel_y))
+            elif selector:
+                hovered = await cu.hover_by_selector(selector)
+            if hovered:
+                await asyncio.sleep(0.5)
+            return hovered
+
         prefer_dom = action_type == "dom_click"
+        if action_type == "double_click":
+            if pixel_x is not None and pixel_y is not None:
+                ok = await cu.double_click_at_pixel(int(pixel_x), int(pixel_y))
+                if ok:
+                    state.action_triggered = True
+                    logger.info(f"[PlaybackGraph] Hand double-click: ({pixel_x}, {pixel_y}) — {reason}")
+                    return True
+            if selector:
+                ok = await cu.click_by_selector(selector)
+                if ok:
+                    state.action_triggered = True
+                    return True
+            return False
+
         clicked = False
 
-        # Tier 1: CSS Selector (DOM-first when facade/mirror state chosen)
+        # Tier 1: Targeted DOM/Selector click (when prefer_dom=False, ComputerUse moves cursor to element center and clicks)
         if selector:
             clicked = (
                 await cu.click_by_selector(selector, prefer_dom=True)
@@ -677,74 +907,39 @@ class PlaybackGraph:
             )
             if clicked:
                 state.action_triggered = True
-                mode = "DOM selector" if prefer_dom else "CSS selector"
+                mode = "DOM selector" if prefer_dom else "Hand selector"
                 logger.info(f"[PlaybackGraph] Clicked {mode}: {selector!r} — {reason}")
                 if prefer_dom:
                     await asyncio.sleep(1.5)
 
-        # Tier 2: LLM Pixel Coordinates
+        # Tier 2: Vision Pixel Coordinates (Hand cursor moves smoothly to visual target and clicks)
+        is_unblocking = bool(plan.get("unblocking")) or state.is_unblocking_action
         if not clicked and pixel_x is not None and pixel_y is not None:
             try:
                 clicked = await cu.click_at_pixel(int(pixel_x), int(pixel_y))
                 if clicked:
                     state.action_triggered = True
-                    logger.info(f"[PlaybackGraph] Clicked LLM pixel: ({pixel_x}, {pixel_y}) — {reason}")
-                    if not self.skip_fullscreen:
+                    logger.info(f"[PlaybackGraph] Hand clicked LLM pixel: ({pixel_x}, {pixel_y}) — {reason}")
+                    if not self.skip_fullscreen and not is_unblocking:
                         await self.request_fullscreen_fn(state.page)
             except Exception as e:
-                logger.debug(f"[PlaybackGraph] Tier 2 pixel click error: {e}")
-
-        # Tier 3: Heuristic Pixel Search (skip for targeted dom_click)
-        if not clicked and not prefer_dom:
-            clicked = await cu.find_play_by_pixel()
-            if clicked:
-                state.action_triggered = True
-                logger.info("[PlaybackGraph] Clicked heuristic pixel search")
-                if not self.skip_fullscreen:
-                    await self.request_fullscreen_fn(state.page)
+                logger.debug(f"[PlaybackGraph] Hand pixel click error: {e}")
 
         return clicked
 
     async def node_popup_recovery(self, state: PlaybackState, plan: dict[str, Any]) -> None:
-        """Handles popups spawned by click-jacking and retries target clicks."""
-        cu = ComputerUse(state.page)
+        """Poll briefly after a Hand action; never blind-loop clicks — let Vision re-observe."""
         selector = plan.get("selector")
         prefer_dom = plan.get("action_type") == "dom_click"
         px, py = plan.get("pixel_x"), plan.get("pixel_y")
-        saw_any_popup = bool(state.popup_seen)
 
-        # Multi-click retry bounded to 4 attempts with smart polling
-        for retry in range(1, 5):
-            if await poll_until_playing(state.page, self.goal_reached_fn, timeout_s=1.5):
-                state.record_transition("PopupRecovery", f"Media ready during recovery retry {retry}")
-                break
-
-            dismissed = await self.pre_pass_fn(state.page)
-            saw_popup = state.popup_seen
-            saw_any_popup = saw_any_popup or bool(saw_popup)
-            state.popup_seen = False
-            state.action_triggered = True
-
-            if dismissed or saw_popup:
-                logger.info(f"[PlaybackGraph] Dismissed popup/overlay (retry {retry}/4) — re-clicking target")
-            else:
-                logger.info(f"[PlaybackGraph] Re-clicking target (retry {retry}/4)")
-
-            await asyncio.sleep(0.3)
-            if selector:
-                if prefer_dom:
-                    await cu.click_by_selector(selector, prefer_dom=True)
-                else:
-                    await cu.click_by_selector(selector)
-            elif px is not None and py is not None:
-                await cu.click_at_pixel(int(px), int(py))
-            elif not prefer_dom:
-                await cu.find_play_by_pixel()
-
-        if saw_any_popup or state.ad_redirect_detected:
+        wait_s = 2.0 if state.is_unblocking_action else 1.5
+        if not await poll_until_playing(state.page, self.goal_reached_fn, timeout_s=wait_s):
+            return
+        if state.popup_seen or state.ad_redirect_detected:
             return
 
-        # Record strategy if clicked without ad popups/redirects
+        # Record strategy only when the action genuinely started playback cleanly
         if selector:
             state.remember_strategy(
                 "llm_selector",
@@ -757,29 +952,13 @@ class PlaybackGraph:
                 f"LLM pixel click on attempt {state.attempt}",
                 {"pixel_x": px, "pixel_y": py},
             )
-        else:
-            state.remember_strategy(
-                "heuristic_pixel",
-                f"heuristic pixel click on attempt {state.attempt}",
-                {"heuristic_pixel": True},
-            )
 
     async def node_post_click_recovery(self, state: PlaybackState) -> bool:
-        """Run post-click unblocking and fallback direct play."""
-        state.record_transition("PostClickRecovery", "Running post-click recovery")
-        await self.pre_pass_fn(state.page)
-
+        """Try Web API video.play() only if ready; otherwise yield cleanly back to Vision."""
         if await self.force_play_js_fn(state.page):
             state.remember_strategy("force_play_js", "post-click force video.play()")
             if await self._confirm_goal(state, "post-click force video.play()"):
                 return True
-
-        if state.is_unblocking_action:
-            if await self.try_direct_play_fn(state.page, max_click_retries=2):
-                state.remember_strategy("direct_play", "post-click accessibility/direct play")
-                if await self._confirm_goal(state, "post-click accessibility/direct play"):
-                    return True
-
         return False
 
     async def node_confirm_fullscreen(self, state: PlaybackState, reason: str) -> bool:
@@ -799,7 +978,6 @@ class PlaybackGraph:
             state.nav_after_action = False
 
             await self.request_fullscreen_fn(state.page)
-            # Smart poll: verify page didn't crash or stop playing
             await asyncio.sleep(1.0)
 
             if state.nav_after_action:
@@ -812,8 +990,6 @@ class PlaybackGraph:
                 await asyncio.sleep(0.8)
                 if await self.force_play_js_fn(state.page):
                     continue
-                if await self.try_direct_play_fn(state.page, max_click_retries=2):
-                    continue
                 return False
 
             if await self.is_playing_fn(state.page):
@@ -822,8 +998,6 @@ class PlaybackGraph:
 
             logger.warning(f"[PlaybackGraph] Playback stopped after fullscreen request ({fs_attempt}/4); retrying")
             if await self.force_play_js_fn(state.page):
-                continue
-            if await self.try_direct_play_fn(state.page, max_click_retries=2):
                 continue
             return False
 

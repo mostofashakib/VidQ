@@ -8,6 +8,7 @@ selector fallback for non-standard players that don't expose proper ARIA.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -128,15 +129,26 @@ class ComputerUse:
 
         async def _native_click() -> bool:
             try:
+                el = await target.query_selector(selector) if hasattr(target, "query_selector") else None
+                if el and await el.is_visible():
+                    box = await el.bounding_box()
+                    if box and box.get("width", 0) > 0 and box.get("height", 0) > 0:
+                        cx = int(box["x"] + box["width"] / 2)
+                        cy = int(box["y"] + box["height"] / 2)
+                        if await self.click_at_pixel(cx, cy):
+                            logger.info(
+                                f"{'Hand' if is_main else 'Frame hand'} click: {selector} ({cx},{cy})"
+                                + ("" if is_main else f" ({frame_label})")
+                            )
+                            return True
+                    await el.click(timeout=2500, force=False)
+                    logger.info(f"{'Native' if is_main else 'Frame native'} click: {selector}" + ("" if is_main else f" ({frame_label})"))
+                    return True
                 if is_main:
                     await target.click(selector, timeout=2500, force=False)
-                else:
-                    el = await target.query_selector(selector)
-                    if not el or not await el.is_visible():
-                        return False
-                    await el.click(timeout=2500, force=False)
-                logger.info(f"{'Native' if is_main else 'Frame native'} click: {selector}" + ("" if is_main else f" ({frame_label})"))
-                return True
+                    logger.info(f"Native click: {selector}")
+                    return True
+                return False
             except Exception:
                 return False
 
@@ -148,14 +160,47 @@ class ComputerUse:
 
     async def click_by_selector(self, selector: str, prefer_dom: bool = False) -> bool:
         """
-        Click by CSS selector across the main page and child frames.
+        Click by CSS or `text:` selector across the main page and child frames.
 
         When `prefer_dom=True` (e.g. JS click-facade overlays with pointer
         click-hijacks), invokes DOM `.click()` before Playwright pointer clicks.
         """
+        sel_stripped = selector.strip()
+        if sel_stripped.lower().startswith("text:"):
+            label = sel_stripped.split(":", 1)[1].strip().strip("\"'")
+            if label and await self._click_by_visible_text(label):
+                return True
+            return False
+
         for target in self._non_ad_targets():
             if await self._click_selector_on_target(target, selector, is_main=(target is self._page), prefer_dom=prefer_dom):
                 return True
+
+        # If vision supplied a plain button label (e.g. "Close & Play") without `text:`, click it via visible text.
+        if not prefer_dom and not any(ch in sel_stripped for ch in ".#[]>:()"):
+            return await self._click_by_visible_text(sel_stripped)
+        return False
+
+    async def _click_by_visible_text(self, label: str) -> bool:
+        """Locate visible button/text across non-ad frames and move Hand cursor to click its box."""
+        if not label:
+            return False
+        for target in self._non_ad_targets():
+            try:
+                loc = target.get_by_text(label, exact=False).first
+                if await loc.is_visible():
+                    box = await loc.bounding_box()
+                    if box and box.get("width", 0) > 0 and box.get("height", 0) > 0:
+                        cx = int(box["x"] + box["width"] / 2)
+                        cy = int(box["y"] + box["height"] / 2)
+                        if await self.click_at_pixel(cx, cy):
+                            logger.info(f"Hand text click: {label!r} ({cx},{cy})")
+                            return True
+                    await loc.click(timeout=2500)
+                    logger.info(f"Text click: {label!r}")
+                    return True
+            except Exception:
+                continue
         return False
 
     async def click(
@@ -217,39 +262,104 @@ class ComputerUse:
         }
         clicked = 0
         for target in self._non_ad_targets():
-            try:
-                buttons = target.get_by_role("button")
-                count = await buttons.count()
-                for i in range(min(count, 50)):
-                    btn = buttons.nth(i)
-                    try:
-                        if not await btn.is_visible():
+            for sel in (
+                "button, input[type='button'], input[type='submit'], [role='button']",
+                "a",
+            ):
+                try:
+                    buttons = target.locator(sel)
+                    count = await buttons.count()
+                    for i in range(min(count, 80)):
+                        btn = buttons.nth(i)
+                        try:
+                            if not await btn.is_visible():
+                                continue
+                            aria_label = (await btn.get_attribute("aria-label") or "").strip().lower()
+                            val_text = (await btn.get_attribute("value") or "").strip().lower()
+                            text = (await btn.inner_text() or "").strip().lower() or val_text
+                            if any(phrase == text or phrase == aria_label for phrase in accept_phrases):
+                                await btn.click(timeout=2000)
+                                logger.info(f"ARIA consent click: '{text or aria_label}'")
+                                clicked += 1
+                        except Exception:
                             continue
-                        aria_label = (await btn.get_attribute("aria-label") or "").strip().lower()
-                        text = (await btn.inner_text() or "").strip().lower()
-                        if any(phrase == text or phrase == aria_label for phrase in accept_phrases):
-                            await btn.click(timeout=2000)
-                            logger.info(f"ARIA consent click: '{text or aria_label}'")
-                            clicked += 1
-                    except Exception:
-                        continue
-            except Exception:
-                pass
+                except Exception:
+                    pass
         return clicked
+
+    def _clamp_coords(self, x: int, y: int) -> tuple[int, int]:
+        """Clamp viewport coordinates cleanly inside the active viewport bounds."""
+        vp = getattr(self._page, "viewport_size", None) or {"width": 1920, "height": 1080}
+        max_x = max(2, int(vp.get("width", 1920)) - 2)
+        max_y = max(2, int(vp.get("height", 1080)) - 2)
+        return max(1, min(int(x), max_x)), max(1, min(int(y), max_y))
+
+    async def move_to_pixel(self, x: int, y: int, steps: int = 8) -> bool:
+        """Move the mouse cursor smoothly to viewport coordinates like a human hand."""
+        cx, cy = self._clamp_coords(x, y)
+        try:
+            await self._page.mouse.move(cx, cy, steps=steps)
+            return True
+        except Exception as e:
+            logger.debug(f"move_to_pixel ({cx}, {cy}) failed: {e}")
+            return False
+
+    async def hover_at_pixel(self, x: int, y: int) -> bool:
+        """Move the cursor over (x, y) and pause briefly to wake hover controls."""
+        cx, cy = self._clamp_coords(x, y)
+        if not await self.move_to_pixel(cx, cy, steps=8):
+            return False
+        await asyncio.sleep(0.15)
+        logger.info(f"Hovered at ({cx}, {cy})")
+        return True
+
+    async def hover_by_selector(self, selector: str) -> bool:
+        """Move the mouse cursor over an element's visual center across non-ad frames."""
+        for target in self._non_ad_targets():
+            try:
+                el = await target.query_selector(selector)
+                if not el or not await el.is_visible():
+                    continue
+                box = await el.bounding_box()
+                if box and box.get("width", 0) > 0 and box.get("height", 0) > 0:
+                    cx = int(box["x"] + box["width"] / 2)
+                    cy = int(box["y"] + box["height"] / 2)
+                    return await self.hover_at_pixel(cx, cy)
+                await el.hover(timeout=2000)
+                logger.info(f"Hovered selector: {selector}")
+                return True
+            except Exception:
+                continue
+        return False
 
     async def click_at_pixel(self, x: int, y: int) -> bool:
         """
-        Click at absolute viewport pixel coordinates.
-        Sends a real synthesised mouse event — bypasses all DOM selection and
-        works even when the player lives inside a sandboxed iframe or uses a
-        canvas-based UI where ARIA and CSS selectors cannot reach.
+        Move the mouse cursor smoothly to (x, y) and click like a human.
+        Triggers real hover + mousemove + pointer events and works inside
+        cross-origin/sandboxed iframes or canvas players.
         """
+        cx, cy = self._clamp_coords(x, y)
         try:
-            await self._page.mouse.click(x, y)
-            logger.info(f"Pixel click at ({x}, {y})")
+            await self._page.mouse.move(cx, cy, steps=8)
+            await asyncio.sleep(0.06)
+            await self._page.mouse.click(cx, cy, delay=40)
+            logger.info(f"Hand click at ({cx}, {cy})")
             return True
         except Exception as e:
-            logger.debug(f"pixel_click ({x}, {y}) failed: {e}")
+            logger.debug(f"click_at_pixel ({cx}, {cy}) failed: {e}")
+            return False
+
+    async def double_click_at_pixel(self, x: int, y: int) -> bool:
+        """Move the mouse cursor smoothly to (x, y) and double-click."""
+        cx, cy = self._clamp_coords(x, y)
+        try:
+            await self._page.mouse.move(cx, cy, steps=8)
+            await asyncio.sleep(0.06)
+            await self._page.mouse.dblclick(cx, cy, delay=40)
+            logger.info(f"Hand double-click at ({cx}, {cy})")
+            return True
+        except Exception as e:
+            logger.debug(f"double_click_at_pixel ({cx}, {cy}) failed: {e}")
             return False
 
     async def find_play_by_pixel(
@@ -270,20 +380,29 @@ class ComputerUse:
         """
         try:
             rect = await self._page.evaluate("""() => {
-                // Largest video element in main frame
-                const videos = Array.from(document.querySelectorAll('video'));
+                // Largest visible on-screen video element in main frame
+                const vw = window.innerWidth || 1920;
+                const vh = window.innerHeight || 1080;
+                const isOnScreen = (b) => (
+                    b.width >= 120 && b.height >= 90 &&
+                    b.left >= 0 && b.top >= 0 &&
+                    b.right <= vw + 20 && b.bottom <= vh + 20
+                );
+                const videos = Array.from(document.querySelectorAll('video')).filter(v => {
+                    if (v.muted && v.offsetWidth > 0 && (v.offsetWidth * v.offsetHeight) < 120000) return false;
+                    return isOnScreen(v.getBoundingClientRect());
+                });
                 if (videos.length) {
                     const v = videos.reduce((best, cur) => {
                         return (cur.offsetWidth * cur.offsetHeight) > (best.offsetWidth * best.offsetHeight)
                             ? cur : best;
                     }, videos[0]);
                     const b = v.getBoundingClientRect();
-                    if (b.width > 0 && b.height > 0)
-                        return { x: b.left + b.width / 2, y: b.top + b.height / 2, src: 'video' };
+                    return { x: b.left + b.width / 2, y: b.top + b.height / 2, src: 'video' };
                 }
                 // Largest visible iframe (proxy for embedded player)
                 const iframes = Array.from(document.querySelectorAll('iframe'))
-                    .filter(f => { const b = f.getBoundingClientRect(); return b.width > 0 && b.height > 0; });
+                    .filter(f => isOnScreen(f.getBoundingClientRect()));
                 if (iframes.length) {
                     const f = iframes.reduce((best, cur) => {
                         const ba = best.getBoundingClientRect(), ca = cur.getBoundingClientRect();
@@ -329,6 +448,16 @@ class ComputerUse:
             await self._page.keyboard.press(key)
         except Exception as e:
             logger.debug(f"key press '{key}' failed: {e}")
+
+    async def go_back(self) -> bool:
+        """Navigate back in browser history when a click redirected to an ad page."""
+        try:
+            await self._page.go_back(wait_until="domcontentloaded", timeout=10000)
+            logger.info("Navigated browser Back.")
+            return True
+        except Exception as e:
+            logger.debug(f"go_back failed: {e}")
+            return False
 
     async def mouse_move(self, x: int, y: int) -> None:
         """Move the mouse cursor to the given page coordinates."""

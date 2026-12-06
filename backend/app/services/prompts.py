@@ -40,71 +40,64 @@ class Prompts:
         state_summary: str = "",
     ) -> str:
         """
-        State-aware vision prompt for browser automation.
-        Shows the vision model the live browser state, screenshot, ARIA tree,
-        and interactive HTML so it diagnoses the current page state first and
-        picks the matching action (`dom_click`, `click`, `wait`, `scroll`,
-        `done`, or `abort`).
+        Eyes-and-Hands vision prompt for human-like browser interaction.
+        Shows the vision model the live screenshot, browser state, ARIA tree,
+        and compact HTML so it visually identifies what is on screen and chooses
+        the exact pointer/keyboard/navigation action (`click`, `double_click`,
+        `hover`, `dom_click`, `key_press`, `scroll`, `back`, `wait`, `done`, `abort`).
         """
         context = (
-            f"ATTEMPT {attempt + 1}: the previous action did NOT achieve active media yet. "
-            "Compare the screenshot and browser state below to see what changed and choose the next step.\n\n"
+            f"STEP {attempt + 1}: Re-examine the current screenshot after the last action. "
+            "Unexpected popups, overlays, ads, countdowns, or hidden controls may have appeared — "
+            "act on what you actually see RIGHT NOW.\n\n"
             if attempt > 0
             else ""
         )
         state_section = (
-            "\nLIVE BROWSER STATE (DOM / frames / videos / previous action):\n"
-            + state_summary.strip()
-            + "\n"
+            "\nLIVE BROWSER STATE:\n" + state_summary.strip() + "\n"
             if state_summary
             else ""
         )
         aria_section = (
-            "\nACCESSIBILITY TREE (ARIA snapshot — use this first for precise element identification):\n"
-            + aria_snapshot[:3000]
-            + "\n"
+            "\nACCESSIBILITY TREE:\n" + aria_snapshot[:2000] + "\n"
             if aria_snapshot
             else ""
         )
         return (
-            "You are a vision-guided browser automation agent. First inspect the screenshot "
-            "and LIVE BROWSER STATE to diagnose what is currently on screen, then pick the ONE "
-            "right next action.\n\n"
+            "You are a human-like browser operator with EYES (this screenshot) and HANDS (mouse, keyboard, scroll, back).\n"
+            "Inspect the screenshot carefully, identify any obstacle or unexpected element (cookie/age gate, popup modal, "
+            "floating ad, tiny 'X' close button, 'Close & Play' blocker, 'Skip Ad', lazy facade wrapper, hidden hover bar, "
+            "ad redirect, buffering spinner, or paused player), and choose ONE precise next action.\n\n"
             f"{context}"
-            f"SCREENSHOT INFO: The attached screenshot is EXACTLY {viewport_width}×{viewport_height} pixels "
-            f"and matches the browser viewport 1:1. Pixel (0,0) is the TOP-LEFT corner; "
-            f"pixel ({viewport_width - 1},{viewport_height - 1}) is the BOTTOM-RIGHT corner. "
-            "All pixel_x/pixel_y values you return MUST be integers within these bounds.\n\n"
-            "STEP 1 — DIAGNOSE `page_state` FROM THE SCREENSHOT:\n"
-            "  • consent_or_age_gate      — Cookie banner, GDPR popup, or 18+/age verification gate\n"
-            "  • ad_or_overlay            — Ad banner, fake close/popup modal, or skip-ad countdown\n"
-            "  • facade_or_embed_gate     — Lazy player wrapper / thumbnail with play icon overlay or 'Click to watch/load' facade before an actual <video>/<iframe> loads\n"
-            "  • mirror_selection         — Multiple server/mirror/player buttons needing selection\n"
-            "  • loading                  — Spinner, buffering indicator, or iframe currently loading\n"
-            "  • paused_player            — Real video player is visible and ready, waiting for Play\n"
-            "  • playing                  — Video is already visibly playing\n"
-            "  • below_fold               — Player or embed area is off-screen / cut off below the fold\n"
-            "  • blocked_or_unavailable   — Video deleted, 404, geo-blocked, or Cloudflare block\n\n"
-            "STEP 2 — CHOOSE `action_type` FOR THAT STATE:\n"
-            "  • dom_click — Best for `facade_or_embed_gate` or `mirror_selection` (e.g. `#player-wrapper .play-button`, `.play-button`, `#overlay_layer`, `.wp-btn-iframe__shortcode`, `.srv`) to trigger JS player mount callbacks via selector WITHOUT tripping coordinate ad hijacks.\n"
-            "  • click     — Use for `consent_or_age_gate`, `ad_or_overlay`, `paused_player`, or visual-only buttons inside sandboxed iframes/canvas (via CSS selector or center pixel_x/pixel_y).\n"
-            "  • wait      — Use for `loading` (spinner/buffering already in progress; do not interrupt).\n"
-            "  • scroll    — Use for `below_fold` when the video player is lower on the page.\n"
-            "  • done      — Use for `playing` when the main video is already active.\n"
-            "  • abort     — Use ONLY when `blocked_or_unavailable` confirms no video can load.\n\n"
-            "INTERACTION TIERS FOR CLICK TARGETS:\n"
-            "1. Use the ACCESSIBILITY TREE or INTERACTIVE HTML to find the most specific CSS selector (`action_selector`).\n"
-            "2. Leave `pixel_x`/`pixel_y` null whenever `action_selector` identifies the element.\n"
-            "3. Only provide `pixel_x`/`pixel_y` when you see a button in the screenshot (e.g. inside an isolated iframe/canvas) that has no usable selector.\n\n"
-            "Return ONLY valid JSON — no markdown, no <think> block, no extra text:\n"
-            '{"page_state": "one state above", '
-            '"action_type": "dom_click|click|wait|scroll|done|abort", '
-            '"action_selector": "selector or null", '
+            f"VIEWPORT: {viewport_width}x{viewport_height}px (0,0 top-left to {viewport_width - 1},{viewport_height - 1} bottom-right). "
+            "Return integer pixel_x, pixel_y within these bounds.\n\n"
+            "PAGE STATES:\n"
+            "  consent_or_age_gate | ad_or_overlay | facade_or_embed_gate | mirror_selection | "
+            "loading | paused_player | playing | below_fold | ad_redirect | blocked_or_unavailable\n\n"
+            "HAND TOOLS (pick ONE):\n"
+            "  • click        — Move mouse to target center and click. Read exact (pixel_x, pixel_y) from the screenshot and VISIBLE TARGETS (e.g. 'Close & Play', 'X' close icon, 'Continue', Play button, or visible corner icon). Also set action_selector if listed.\n"
+            "  • double_click — Move mouse to (pixel_x, pixel_y) and double-click.\n"
+            "  • hover        — Move mouse over (pixel_x, pixel_y) or action_selector without clicking to reveal hidden controls/close buttons.\n"
+            "  • dom_click    — Invoke JS el.click() on action_selector ONLY when a facade wrapper hijacks pointer clicks with ads.\n"
+            "  • key_press    — Press a key ('Escape', 'Space', 'Enter', 'f') via action_selector.\n"
+            "  • scroll       — Scroll 'down' or 'up' via action_selector.\n"
+            "  • back         — Navigate browser Back after an ad redirect.\n"
+            "  • wait         — Wait ~2s while buffering/countdown runs.\n"
+            "  • done         — Main video is visibly playing.\n"
+            "  • abort        — Video permanently missing (404 / removed).\n\n"
+            "RULES:\n"
+            "- If a pre-roll video ad or 'Skip ad in Xs' / 'Ends in Xs' countdown is running inside the player, use `wait` (~2s) — NEVER click Play/Pause during a running ad (that pauses the ad). Once 'Skip ad' or close 'X' is clickable, `click` IT.\n"
+            "- Never repeat an action/pixel from PRIOR ATTEMPTS that spawned a popup or failed; pick a different button/target (e.g. 'Close & Play' or 'X').\n"
+            "- Do NOT click external banner ads outside the video player.\n\n"
+            "Return ONLY valid JSON (no markdown, no <think>):\n"
+            '{"page_state": "paused_player", '
+            '"action_type": "click", '
+            '"action_selector": null, '
             '"pixel_x": null, "pixel_y": null, '
-            '"reason": "one short sentence explaining what the screenshot shows and why this action fits"}'
+            '"reason": "short description of what is visible and target"}'
             + state_section
             + aria_section
-            + "\nINTERACTIVE HTML:\n"
+            + "\nHTML:\n"
             + interactive_html
         )
 
