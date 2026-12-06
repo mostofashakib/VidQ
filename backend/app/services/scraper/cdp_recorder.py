@@ -26,12 +26,14 @@ import imageio_ffmpeg
 from app.config import get_settings
 from app.services.checkpoint_store import remove_checkpoint
 from app.services.scraper.media import _validate_mp4
+from app.services.scraper.playback_graph import PlaybackListenerScope, PlaybackState
 from app.services.scraper.recorder_watch import (
     CHECK_INTERVAL_S,
     RecorderSnapshot,
     RecorderWatchTracker,
     _probe_frame_health,
     _recover_paused_or_stalled,
+    handle_unexpected_recording_events,
     pick_recording_target_frame,
 )
 from app.services.scraper.recording_checkpoint import (
@@ -170,6 +172,7 @@ async def record_with_cdp_screencast(
     resume_offset_s: float = 0.0,
     segment_seconds: int = DEFAULT_RECORD_SEGMENT_SECONDS,
     ttl_seconds: int | None = None,
+    checkpoint_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[bool, bool, str | None]:
     """
     Record a playing cross-origin player via CDP `Page.startScreencast`.
@@ -251,6 +254,8 @@ async def record_with_cdp_screencast(
             ttl_seconds=effective_ttl,
             duration_hint_s=dom_video_duration,
         )
+        if checkpoint_callback:
+            checkpoint_callback(checkpoint_manifest)
         logger.info(
             f"[Checkpoint] Saved screencast segment {Path(encoded).name} "
             f"(ct={last_good_ct:.1f}s, saved={checkpoint_manifest.get('recorded_seconds', 0):.1f}s)."
@@ -258,6 +263,10 @@ async def record_with_cdp_screencast(
         seg_start_s = last_good_ct
         last_flush_elapsed = elapsed
         return True
+
+    listener_state = PlaybackState(page=heavy_page, llm_manager=llm_manager, action_triggered=True)
+    listener_scope = PlaybackListenerScope(listener_state)
+    await listener_scope.__aenter__()
 
     try:
         cap_label = f"{actual_record_seconds}s" if actual_record_seconds is not None else "unlimited"
@@ -280,6 +289,9 @@ async def record_with_cdp_screencast(
                 break
 
             try:
+                target_frame = await handle_unexpected_recording_events(
+                    heavy_page, listener_state, target_frame, main_selector, llm_manager
+                )
                 health = await _probe_frame_health(target_frame, main_selector)
                 if health.get("currentTime", -1) < 0:
                     refreshed = await pick_recording_target_frame(heavy_page)
@@ -397,6 +409,7 @@ async def record_with_cdp_screencast(
             progress_callback(100)
         return False, False, f"{_settings.base_url}/temp_storage/{os.path.basename(final_path)}"
     finally:
+        await listener_scope.__aexit__(None, None, None)
         try:
             await cdp.send("Page.stopScreencast")
         except Exception:

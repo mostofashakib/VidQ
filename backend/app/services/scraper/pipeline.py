@@ -556,15 +556,13 @@ async def run_extraction(
             if direct_video_url_llm:
                 seen_media.add(direct_video_url_llm)
 
-            # ── Unwrap lazy DOM facades safely, then run vision-guided playback ──
+            # ── Vision-guided (Eyes & Hands) mount/playback when LLM is present; legacy heuristics only otherwise ──
             if llm_manager:
-                if not await _is_playing(page) and not await _has_non_ad_video(page):
-                    await activate_player_facades(page)
                 if await _is_playing(page) or await _has_non_ad_video(page):
                     logger.info("Fast Pass: media already active — skipping agentic interact.")
                 else:
                     await _agentic_interact(
-                        page, llm_manager, max_attempts=5, extract_only=True
+                        page, llm_manager, max_attempts=6, extract_only=True
                     )
                 # Give the player time to request the video stream after clicking play.
                 # HLS/DASH manifests triggered by the click will appear in network_urls
@@ -750,6 +748,7 @@ async def run_extraction(
                         referer=referer,
                         title_hint=title_hint,
                         thumbnail_hint=thumbnail_hint,
+                        create_if_missing=False,
                     )
                 else:
                     ckpt_dir, ckpt_manifest, resumed_ckpt = None, None, False
@@ -771,8 +770,8 @@ async def run_extraction(
                         f"({len(ckpt_manifest.get('segments') or [])} saved segments, "
                         f"{base_recorded_s:.1f}s recorded)."
                     )
-                if checkpoint_callback and ckpt_manifest is not None:
-                    checkpoint_callback(ckpt_manifest)
+                    if checkpoint_callback:
+                        checkpoint_callback(ckpt_manifest)
 
                 def _persist_incomplete_checkpoint(status_label: str, err_msg: str | None = None) -> None:
                     if ckpt_dir is None or ckpt_manifest is None:
@@ -897,16 +896,16 @@ async def run_extraction(
                     except Exception as e:
                         logger.warning(f"Heavy Pass LLM navigation analysis failed: {e}")
 
-                if not await _is_playing(heavy_page) and not await _has_non_ad_video(heavy_page):
-                    await activate_player_facades(heavy_page)
-
                 if await _is_playing(heavy_page):
                     logger.info("Heavy Pass: video already playing (autoplay) — skipping agentic interact.")
                     playing = True
                 else:
-                    playing = await _agentic_interact(heavy_page, llm_manager, max_attempts=5)
+                    playing = await _agentic_interact(heavy_page, llm_manager, max_attempts=7)
                     if not playing:
                         playing = await _force_play_js(heavy_page)
+                        if not playing and not llm_manager:
+                            await activate_player_facades(heavy_page)
+                            playing = await _force_play_js(heavy_page)
                         if not playing:
                             logger.error("Could not confirm playback — aborting recording to avoid blank capture.")
                             await heavy_context.close()
@@ -939,14 +938,31 @@ async def run_extraction(
                 main_selector = await _get_main_video_selector(target_frame, main_video_selector)
                 prev_target_frame = target_frame
                 target_frame, _ = await wait_through_preroll_ad(
-                    heavy_page, target_frame, main_selector, dom_video_duration, cancel_event
+                    heavy_page, target_frame, main_selector, dom_video_duration, cancel_event,
+                    llm_manager=llm_manager,
                 )
                 if target_frame is not prev_target_frame:
                     main_selector = await _get_main_video_selector(target_frame, main_video_selector)
                 effective_resume_s = 0.0
                 if resume_offset_s > 2.0:
                     achieved_ct = await seek_video_to_checkpoint(target_frame, main_selector, resume_offset_s)
-                    effective_resume_s = achieved_ct if achieved_ct is not None else resume_offset_s
+                    if achieved_ct is None:
+                        if ckpt_dir is not None:
+                            remove_checkpoint(ckpt_dir)
+                        ckpt_dir, ckpt_manifest, _ = prepare_recording_checkpoint(
+                            temp_storage_dir=storage,
+                            url=url,
+                            job_id=job_id or uuid.uuid4().hex,
+                            ttl_seconds=ttl_seconds,
+                            category=category,
+                            referer=referer,
+                            title_hint=title_hint,
+                            thumbnail_hint=thumbnail_hint,
+                            create_if_missing=False,
+                        )
+                        base_recorded_s = 0.0
+                    else:
+                        effective_resume_s = achieved_ct
                 logger.debug(f"MediaRecorder target: {'iframe' if target_frame is not heavy_page else 'main'} / {main_selector}")
 
                 try:
@@ -1064,14 +1080,18 @@ async def run_extraction(
                         window.mediaRecorderError = "video-element-not-found";
                     }} else {{
                         try {{
-                            if (video.paused) {{
-                                await video.play().catch(() => {{}});
-                                await new Promise(r => setTimeout(r, 500));
+                            const waitOrTimeout = (p, ms = 1500) => Promise.race([
+                                Promise.resolve(p).catch(() => {{}}),
+                                new Promise(r => setTimeout(r, ms)),
+                            ]);
+                            if (video.paused && (video.currentSrc || video.src)) {{
+                                await waitOrTimeout(video.play());
+                                await new Promise(r => setTimeout(r, 300));
                             }}
                             if (video.requestFullscreen) {{
-                                await video.requestFullscreen().catch(() => {{}});
+                                await waitOrTimeout(video.requestFullscreen(), 1000);
                             }} else if (video.webkitRequestFullscreen) {{
-                                await video.webkitRequestFullscreen().catch(() => {{}});
+                                await waitOrTimeout(video.webkitRequestFullscreen(), 1000);
                             }}
                             const stream = video.captureStream ? video.captureStream() : video.mozCaptureStream();
                             const tracks = stream ? stream.getTracks() : [];
@@ -1139,6 +1159,7 @@ async def run_extraction(
                         resume_offset_s=effective_resume_s,
                         segment_seconds=segment_seconds,
                         ttl_seconds=ttl_seconds,
+                        checkpoint_callback=checkpoint_callback,
                     )
                 else:
                     logger.debug(f"Recording ({actual_record_seconds or 'unlimited'}s) with human-like watchdog…")
@@ -1160,6 +1181,7 @@ async def run_extraction(
                         resume_offset_s=effective_resume_s,
                         segment_seconds=segment_seconds,
                         ttl_seconds=ttl_seconds,
+                        checkpoint_callback=checkpoint_callback,
                     )
 
                 if was_cancelled:

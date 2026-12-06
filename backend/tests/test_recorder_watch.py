@@ -2,11 +2,12 @@
 
 import pytest
 
-from app.services.scraper.media import is_ad_video_entry
+from app.services.scraper.media import is_ad_frame_url, is_ad_video_entry
 from app.services.scraper.recorder_watch import (
     MAX_STRIKES,
     RecorderSnapshot,
     RecorderWatchTracker,
+    download_mediarecorder_to_mp4,
     is_preroll_ad_state,
     pick_recording_target_frame,
     wait_through_preroll_ad,
@@ -179,3 +180,107 @@ async def test_wait_through_preroll_ad_waits_for_feature_stream():
     target_frame, ready = await wait_through_preroll_ad(page, page, "video", 14400.0, cancel_event=None, max_wait_s=5)
     assert target_frame is page
     assert ready is True
+
+
+def test_ad_frame_url_flags_in_player_ad_spots():
+    assert is_ad_frame_url("https://adspot.cdn.example/s/s/su.php?ss=V-In-Player-A&") is True
+    assert is_ad_frame_url("https://player.example/embed/main") is False
+
+
+@pytest.mark.asyncio
+async def test_download_mediarecorder_to_mp4_extracts_slices_without_browser_download(tmp_path, monkeypatch):
+    import base64
+
+    payload = b"WEBM_SLICE_HEADER_AND_FRAMES" * 64
+    cleaned = False
+
+    class FakeFrame:
+        async def evaluate(self, script, arg=None):
+            nonlocal cleaned
+            if "window.mediaRecorder" in script:
+                return {"size": len(payload), "reason": "ok"}
+            if "window.__vidqStagedWebm" in script and isinstance(arg, dict):
+                offset = int(arg["offset"])
+                length = int(arg["length"])
+                return base64.b64encode(payload[offset : offset + length]).decode("ascii")
+            if "delete window.__vidqStagedWebm" in script:
+                cleaned = True
+                return None
+            raise AssertionError(f"Unexpected evaluate call: {script}")
+
+    captured_bytes = None
+
+    def fake_convert(webm_path: str) -> str:
+        nonlocal captured_bytes
+        with open(webm_path, "rb") as fh:
+            captured_bytes = fh.read()
+        out_mp4 = webm_path.replace(".webm", ".mp4")
+        with open(out_mp4, "wb") as fh:
+            fh.write(b"fake-mp4")
+        return out_mp4
+
+    monkeypatch.setattr("app.services.scraper.recorder_watch._convert_to_mp4", fake_convert)
+    # Force two slices to exercise slice loop + cleanup cleanly
+    monkeypatch.setattr("app.services.scraper.recorder_watch._WEBM_EXTRACT_SLICE_BYTES", 500)
+
+    out = await download_mediarecorder_to_mp4(None, FakeFrame(), str(tmp_path), restart_after=True)
+    assert out is not None and out.endswith(".mp4")
+    assert captured_bytes == payload
+    assert cleaned is True
+    assert not list(tmp_path.glob("rec_*.webm"))
+
+
+@pytest.mark.asyncio
+async def test_download_mediarecorder_to_mp4_returns_none_when_empty(tmp_path):
+    class EmptyFrame:
+        async def evaluate(self, _script, _arg=None):
+            return {"size": 0, "reason": "no_chunks"}
+
+    assert await download_mediarecorder_to_mp4(None, EmptyFrame(), str(tmp_path)) is None
+
+
+@pytest.mark.asyncio
+async def test_computer_use_moves_hand_cursor_smoothly_before_clicking():
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services.scraper.computer_use import ComputerUse
+
+    page = MagicMock()
+    page.viewport_size = {"width": 1280, "height": 720}
+    page.mouse = MagicMock()
+    page.mouse.move = AsyncMock()
+    page.mouse.click = AsyncMock()
+    page.mouse.dblclick = AsyncMock()
+
+    el = MagicMock()
+    el.is_visible = AsyncMock(return_value=True)
+    el.bounding_box = AsyncMock(return_value={"x": 400.0, "y": 300.0, "width": 80.0, "height": 40.0})
+    page.query_selector = AsyncMock(return_value=el)
+    page.frames = [page]
+
+    cu = ComputerUse(page)
+    assert await cu.click_by_selector(".play") is True
+    page.mouse.move.assert_awaited_with(440, 320, steps=8)
+    page.mouse.click.assert_awaited_with(440, 320, delay=40)
+
+    await cu.hover_at_pixel(9000, -10)
+    page.mouse.move.assert_awaited_with(1278, 1, steps=8)
+
+
+@pytest.mark.asyncio
+async def test_recover_paused_or_stalled_uses_eyes_and_hands_agent(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services.scraper.recorder_watch import _recover_paused_or_stalled
+
+    frame = MagicMock()
+    frame.evaluate = AsyncMock(return_value=False)
+    page = MagicMock()
+    llm = MagicMock()
+
+    agent_mock = AsyncMock(return_value=True)
+    facade_mock = AsyncMock()
+    monkeypatch.setattr("app.services.scraper.recorder_watch._agentic_interact", agent_mock)
+    monkeypatch.setattr("app.services.scraper.recorder_watch.activate_player_facades", facade_mock)
+
+    await _recover_paused_or_stalled(page, frame, "video", llm)
+    agent_mock.assert_awaited_once_with(page, llm, max_attempts=3)
+    facade_mock.assert_not_awaited()

@@ -10,6 +10,7 @@ and invokes the vision model to dismiss overlays or re-trigger play when stalled
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import logging
 import math
@@ -30,17 +31,20 @@ from app.services.scraper.recording_checkpoint import (
     should_enable_recording_checkpoint,
 )
 from app.services.scraper.playback import (
+    _agentic_interact,
+    _force_play_js,
+    _is_playing,
+    _media_session_play_and_fullscreen,
+    _request_fullscreen_main_video,
     _try_direct_play,
     activate_player_facades,
 )
 from app.services.scraper.playback_graph import (
+    PlaybackGraph,
+    PlaybackListenerScope,
     PlaybackState,
-    _collect_browser_state_summary,
-    parse_vision_plan,
 )
 from app.services.scraper.computer_use import ComputerUse
-from app.services.prompts import Prompts
-from app.services.scraper.html import _clean_for_interaction
 
 logger = logging.getLogger("VideoScraper")
 
@@ -233,6 +237,33 @@ async def _try_skip_preroll_ad(target_frame: Any, heavy_page: Any) -> bool:
     return False
 
 
+async def _vision_preroll_step(heavy_page: Any, llm_manager: Any) -> None:
+    """Use one Eyes+Hands cycle to dismiss overlays or click visible Skip Ad buttons."""
+    try:
+        graph = PlaybackGraph(
+            is_playing_fn=_is_playing,
+            pre_pass_fn=None,
+            force_play_js_fn=_force_play_js,
+            try_direct_play_fn=None,
+            media_session_fn=_media_session_play_and_fullscreen,
+            request_fullscreen_fn=_request_fullscreen_main_video,
+            skip_fullscreen=True,
+        )
+        state = PlaybackState(page=heavy_page, llm_manager=llm_manager, max_attempts=1, attempt=1)
+        async with PlaybackListenerScope(state):
+            inspection = await graph.node_inspect_page(state)
+            if not inspection:
+                return
+            plan = await graph.node_llm_action(state, inspection)
+            if not plan or plan.get("action_type") in {None, "done", "abort"}:
+                return
+            await graph.node_execute_action(state, plan)
+            if state.ad_redirect_detected:
+                await ComputerUse(heavy_page).go_back()
+    except Exception as exc:
+        logger.debug(f"[MediaRecorder] Vision pre-roll step failed: {exc}")
+
+
 async def wait_through_preroll_ad(
     heavy_page: Any,
     target_frame: Any,
@@ -240,8 +271,9 @@ async def wait_through_preroll_ad(
     expected_duration_s: float | None,
     cancel_event: Any,
     max_wait_s: int = 45,
+    llm_manager: Any | None = None,
 ) -> tuple[Any, bool]:
-    """Wait out or skip a pre-roll ad before recording starts so Heavy Pass captures the real video."""
+    """Wait out or skip a pre-roll ad before recording starts using Eyes+Hands when available."""
     probe_js = f'''() => {{
         const v = document.querySelector({repr(main_selector)}) || document.querySelector('video');
         const adDom = Boolean(document.querySelector('.jw-flag-ads, .vjs-ad-playing, .plyr--ads, [class*="ima-ad"]'));
@@ -286,7 +318,11 @@ async def wait_through_preroll_ad(
                 f"[MediaRecorder] Pre-roll ad active (dur={duration or 0:.1f}s, "
                 f"adDom={ad_dom}, src={src[:80]!r}) — waiting/skipping before recording."
             )
-        await _try_skip_preroll_ad(target_frame, heavy_page)
+        if llm_manager:
+            if sec % 4 == 1:
+                await _vision_preroll_step(heavy_page, llm_manager)
+        else:
+            await _try_skip_preroll_ad(target_frame, heavy_page)
         if state.get("paused"):
             try:
                 await target_frame.evaluate(f'''() => {{
@@ -381,13 +417,37 @@ async def _capture_visual_hash(heavy_page: Any) -> str | None:
         return None
 
 
+async def handle_unexpected_recording_events(
+    heavy_page: Any,
+    listener_state: PlaybackState,
+    target_frame: Any,
+    main_selector: str,
+    llm_manager: Any | None,
+) -> Any:
+    """Recover cleanly from unexpected popups or ad redirects that happen mid-recording."""
+    if listener_state.ad_redirect_detected:
+        logger.warning("[Recorder] Unexpected cross-origin redirect during recording — navigating back.")
+        listener_state.ad_redirect_detected = False
+        listener_state.nav_after_action = False
+        await ComputerUse(heavy_page).go_back()
+        await asyncio.sleep(0.8)
+        target_frame = await pick_recording_target_frame(heavy_page)
+        await _recover_paused_or_stalled(heavy_page, target_frame, main_selector, llm_manager)
+    elif listener_state.popup_seen:
+        logger.info("[Recorder] Unexpected popup closed during recording — checking playback state.")
+        listener_state.popup_seen = False
+        await asyncio.sleep(0.3)
+    listener_state.action_triggered = True
+    return target_frame
+
+
 async def _recover_paused_or_stalled(
     heavy_page: Any,
     target_frame: Any,
     selector: str,
     llm_manager: Any | None,
 ) -> None:
-    """Wake paused/blocked playback: JS play (with muted fallback), then vision or click recovery."""
+    """Wake paused/blocked playback via non-UI video.play(), then Eyes+Hands agent."""
     try:
         unpaused = await target_frame.evaluate(f'''async () => {{
             if (typeof window.jwplayer === 'function') {{
@@ -407,47 +467,81 @@ async def _recover_paused_or_stalled(
 
     if llm_manager:
         try:
-            cu = ComputerUse(heavy_page)
-            shot = await cu.screenshot(quality=75)
-            import base64
-            shot_b64 = base64.b64encode(shot).decode()
-            aria = await cu.aria_snapshot()
-            html = _clean_for_interaction(await heavy_page.content(), max_len=8000)
-            vp = heavy_page.viewport_size or {"width": 1920, "height": 1080}
-            state_summary = await _collect_browser_state_summary(
-                heavy_page, PlaybackState(page=heavy_page, llm_manager=llm_manager, attempt=1)
-            )
-            raw_plan = await llm_manager.execute(
-                Prompts.agentic_interact(
-                    html,
-                    attempt=1,
-                    aria_snapshot=aria,
-                    viewport_width=vp["width"],
-                    viewport_height=vp["height"],
-                    state_summary=state_summary,
-                ),
-                shot_b64,
-            )
-            plan = parse_vision_plan(raw_plan)
-            action = plan.get("action_type")
-            sel = plan.get("selector")
-            px, py = plan.get("pixel_x"), plan.get("pixel_y")
-            logger.info(
-                f"[MediaRecorder] Vision recovery plan: state={plan['page_state']} "
-                f"action={action} sel={sel!r} — {plan['reason']}"
-            )
-            if action == "scroll":
-                await cu.scroll("down", 400)
-            elif action in {"dom_click", "click"} and sel:
-                await cu.click_by_selector(sel, prefer_dom=(action == "dom_click"))
-            elif action == "click" and px is not None and py is not None:
-                await cu.click_at_pixel(px, py)
+            recovered = await _agentic_interact(heavy_page, llm_manager, max_attempts=3)
+            logger.info(f"[MediaRecorder] Eyes+Hands stall recovery finished (resumed={recovered}).")
             return
         except Exception as exc:
-            logger.debug(f"[MediaRecorder] Vision recovery error: {exc}")
+            logger.warning(f"[MediaRecorder] Eyes+Hands recovery error: {exc}")
 
     await activate_player_facades(heavy_page, wait_timeout_s=2.0, max_hops=1)
     await _try_direct_play(heavy_page, max_click_retries=1, allow_pixel_fallback=True)
+
+
+_WEBM_EXTRACT_SLICE_BYTES = 1_048_576
+
+_STAGE_WEBM_JS = """async (restartAfter) => {
+    if (!window.mediaRecorder) return { size: 0, reason: "no_recorder" };
+    const rec = window.mediaRecorder;
+    await new Promise((resolve) => {
+        const done = () => setTimeout(resolve, 250);
+        rec.addEventListener("stop", done, { once: true });
+        try { if (rec.state === "recording") rec.requestData(); } catch (_) {}
+        try {
+            if (rec.state !== "inactive") rec.stop();
+            else done();
+        } catch (_) { done(); }
+    });
+    const chunks = (window.recorderChunks || []).filter(c => c && c.size > 0);
+    window.recorderChunks = [];
+    if (restartAfter) {
+        try {
+            window.mediaRecorder.start(1000);
+            if (window.mediaRecorderStats) window.mediaRecorderStats.started = true;
+        } catch (_) {}
+    }
+    if (!chunks.length) return { size: 0, reason: "no_chunks" };
+    const blob = new Blob(chunks, { type: "video/webm" });
+    window.__vidqStagedWebm = blob;
+    return { size: blob.size, reason: "ok" };
+}"""
+
+_READ_SLICE_JS = """async ({ offset, length }) => {
+    const blob = window.__vidqStagedWebm;
+    if (!blob) return null;
+    const buf = await blob.slice(offset, offset + length).arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let binary = "";
+    const step = 0x8000;
+    for (let i = 0; i < bytes.length; i += step) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+    }
+    return btoa(binary);
+}"""
+
+
+async def _write_staged_webm_slices(target_frame: Any, tmp_webm: str, blob_size: int) -> int:
+    """Stream staged WebM Blob slices from target_frame to disk via base64 without browser downloads."""
+    written = 0
+    try:
+        with open(tmp_webm, "wb") as out_file:
+            offset = 0
+            while offset < blob_size:
+                b64_chunk = await target_frame.evaluate(
+                    _READ_SLICE_JS,
+                    {"offset": offset, "length": _WEBM_EXTRACT_SLICE_BYTES},
+                )
+                if not b64_chunk:
+                    raise RuntimeError(f"Empty WebM slice returned at offset {offset}/{blob_size}")
+                raw = base64.b64decode(b64_chunk)
+                out_file.write(raw)
+                written += len(raw)
+                offset += _WEBM_EXTRACT_SLICE_BYTES
+    finally:
+        try:
+            await target_frame.evaluate("() => { delete window.__vidqStagedWebm; }")
+        except Exception:
+            pass
+    return written
 
 
 async def download_mediarecorder_to_mp4(
@@ -458,53 +552,23 @@ async def download_mediarecorder_to_mp4(
     restart_after: bool = False,
 ) -> str | None:
     """Stop MediaRecorder, extract recorded WebM chunks cleanly, convert to MP4, and return path."""
+    del heavy_page  # Slice transfer works directly against target_frame without <a download>.
     tmp_webm = os.path.join(storage_dir, f"rec_{uuid.uuid4().hex}.webm")
     try:
-        async with heavy_page.expect_download(timeout=15000) as dl_info:
-            await target_frame.evaluate(f'''async () => {{
-                if (!window.mediaRecorder) return;
-                const rec = window.mediaRecorder;
-                await new Promise((resolve) => {{
-                    const done = () => setTimeout(resolve, 200);
-                    rec.addEventListener("stop", done, {{ once: true }});
-                    try {{ if (rec.state === "recording") rec.requestData(); }} catch (_) {{}}
-                    try {{
-                        if (rec.state !== "inactive") rec.stop();
-                        else done();
-                    }} catch (_) {{ done(); }}
-                }});
-                const chunks = (window.recorderChunks || []).filter(c => c && c.size > 0);
-                window.recorderChunks = [];
-                if (!chunks.length) {{
-                    const empty = new Blob(["empty"], {{ type: "text/plain" }});
-                    const a = document.createElement("a");
-                    a.href = URL.createObjectURL(empty);
-                    a.download = "empty.txt";
-                    document.body.appendChild(a);
-                    a.click();
-                    return;
-                }}
-                const blob = new Blob(chunks, {{ type: "video/webm" }});
-                const a = document.createElement("a");
-                a.href = URL.createObjectURL(blob);
-                a.download = "segment.webm";
-                document.body.appendChild(a);
-                a.click();
-                if ({str(restart_after).lower()}) {{
-                    try {{
-                        window.mediaRecorder.start(1000);
-                        window.mediaRecorderStats.started = true;
-                    }} catch (_) {{}}
-                }}
-            }}''')
-        download = await dl_info.value
-        if "segment.webm" not in download.suggested_filename:
+        stage_info = await target_frame.evaluate(_STAGE_WEBM_JS, bool(restart_after))
+        blob_size = int((stage_info or {}).get("size") or 0)
+        reason = (stage_info or {}).get("reason") or "unknown"
+        if blob_size <= 0:
+            logger.warning(f"[MediaRecorder] No recorded WebM bytes to extract (reason={reason}).")
             return None
         os.makedirs(storage_dir, exist_ok=True)
-        await download.save_as(tmp_webm)
+        written = await _write_staged_webm_slices(target_frame, tmp_webm, blob_size)
+        logger.info(
+            f"[MediaRecorder] Extracted {written // 1024}KB WebM directly from target frame."
+        )
         return await asyncio.to_thread(_convert_to_mp4, tmp_webm)
     except Exception as exc:
-        logger.debug(f"[MediaRecorder] WebM extract failed: {exc}")
+        logger.warning(f"[MediaRecorder] WebM extract failed: {exc}")
         return None
     finally:
         if os.path.exists(tmp_webm):
@@ -573,6 +637,7 @@ async def watch_mediarecorder(
     resume_offset_s: float = 0.0,
     segment_seconds: int = DEFAULT_RECORD_SEGMENT_SECONDS,
     ttl_seconds: int | None = None,
+    checkpoint_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[bool, bool]:
     """
     Monitor active MediaRecorder recording until finished, cancelled, or stuck.
@@ -587,8 +652,12 @@ async def watch_mediarecorder(
     last_good_ct = resume_offset_s
     last_flush_elapsed = 0
     effective_ttl = ttl_seconds or get_settings().enhance_checkpoint_ttl_seconds
+    listener_state = PlaybackState(page=heavy_page, llm_manager=llm_manager, action_triggered=True)
+    listener_scope = PlaybackListenerScope(listener_state)
+    await listener_scope.__aenter__()
 
-    while actual_record_seconds is None or elapsed < actual_record_seconds:
+    try:
+      while actual_record_seconds is None or elapsed < actual_record_seconds:
         if cancel_event and cancel_event.is_set():
             was_cancelled = True
             break
@@ -604,6 +673,9 @@ async def watch_mediarecorder(
             break
 
         try:
+            target_frame = await handle_unexpected_recording_events(
+                heavy_page, listener_state, target_frame, main_selector, llm_manager
+            )
             health = await _probe_frame_health(target_frame, main_selector)
             if health.get("currentTime", -1) < 0:
                 refreshed_frame = await pick_recording_target_frame(heavy_page)
@@ -701,8 +773,12 @@ async def watch_mediarecorder(
                 if flushed:
                     seg_start_s = last_good_ct
                     last_flush_elapsed = elapsed
+                    if checkpoint_callback:
+                        checkpoint_callback(checkpoint_manifest)
         except Exception as exc:
             logger.debug(f"MediaRecorder health check error: {exc}")
+    finally:
+        await listener_scope.__aexit__(None, None, None)
 
     if (
         not was_cancelled
