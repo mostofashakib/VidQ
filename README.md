@@ -74,7 +74,7 @@ CORS_ORIGINS=http://localhost:3000
 BASE_URL=http://localhost:8000
 ```
 
-To run the LLMs locally with Ollama:
+To run the LLMs locally with Ollama (or point to a remote Ollama server):
 
 ```env
 LLM_PROVIDER=ollama
@@ -83,10 +83,11 @@ OLLAMA_HOST=http://127.0.0.1:11434
 OLLAMA_MODEL=bonsai-2:4b
 ```
 
-To use hosted LLMs:
+To use hosted LLMs or an OpenAI-compatible inference gateway:
 
 ```env
 OPENAI_API_KEY=
+OPENAI_BASE_URL=
 ANTHROPIC_API_KEY=
 OPENROUTER_API_KEY=
 OPENROUTER_MODEL=google/gemma-4-31b-it:free
@@ -98,6 +99,8 @@ Each provider's model is configurable. These are the defaults:
 OPENAI_MODEL=gpt-4o
 CLAUDE_MODEL=claude-haiku-4-5-20251001
 ```
+
+Leave `LLM_PROVIDER` blank to enable automatic fallback across all configured providers (`Ollama` → `OpenAI` → `Anthropic` → `OpenRouter`). Note that Download navigation requires a **vision-capable** model.
 
 To put the app behind a password:
 
@@ -131,6 +134,21 @@ SEARCH_SAFE_SEARCH=off
 ```
 
 `SEARCH_SAFE_SEARCH` sets the safe-search level for the search engines that Search drives in the browser: `off` (the default), `moderate` or `strict`. Search uses the same browser and LLM settings as Download.
+
+### Security & malware protection
+
+```env
+MALWARE_SCAN_ENABLED=true
+CLAMAV_MODE=auto
+```
+
+Every downloaded, uploaded, checkpointed, or proxied media file goes through multi-layer threat checks in `backend/app/services/file_security.py` and `backend/app/services/url_safety.py`:
+
+- **SSRF & header filtering:** Rejects private/loopback external URLs, dangerous executable/installer/script extensions (`.exe`, `.dmg`, `.pkg`, `.sh`, `.bat`, `.ps1`, `.lnk`, `.apk`, `.html`, double extensions, etc.), and unsafe `Content-Type` / `Content-Disposition` headers before writing bytes.
+- **Leading magic-byte allowlist:** Inspects the first streamed bytes immediately and aborts if a binary executable (`MZ`, `ELF`, `Mach-O`, `XAR`), archive (`PK`, `RAR`, `7z`), PDF, or script/HTML payload arrives — requiring an authentic video/audio container header (`ftyp` MP4/MOV, WebM/MKV, FLV, Ogg, RIFF, MPEG-TS/PS, MP3/FLAC).
+- **Container & polyglot inspection:** Walks ISO-BMFF MP4 box headers to block malformed atoms, trailing appended payloads, and embedded scripts/binaries inside metadata/padding boxes, and scans trailing bytes on non-MP4 streams.
+- **Browser & extractor hardening:** Scraping contexts enforce `accept_downloads=False` with automatic cancellation/deletion of any unsolicited page `download` events, and `yt-dlp` runs with `--no-exec` and `--proto +https,+http,-file,-ftp`.
+- **Optional ClamAV CLI scan:** `CLAMAV_MODE=auto` (default) also runs `clamdscan` or `clamscan` automatically when installed on the host (`required` fails closed if missing; `off` disables CLI scanning).
 
 ### Enhance backend
 
@@ -288,10 +306,11 @@ When you submit a link, the backend first fetches the page's plain HTML and chec
 
 Each job then tries these stages in order and stops at the first one that works:
 
-1. Direct files and minimal embed pages download straight away with ffmpeg, with curl as a fallback.
+1. Player-config scripts, direct files and minimal embed pages download directly with `ffmpeg`, `yt-dlp`, or sequential `httpx` streaming (with `Range:` resume for rate-paced EOF-`moov` MP4s).
 2. `yt-dlp` tries the page.
-3. The browser opens the page. It gets past Cloudflare if needed (rotating proxies, then clicking through the challenge), asks an LLM where the player controls are, starts playback and collects every media URL the page loads. It then picks the main video (see below) and downloads it with the browser session's cookies. Media files often sit behind the same Cloudflare check as the page.
-4. If nothing downloads, the ComputerUse engine drives the player and records it in-page with MediaRecorder.
+3. The browser opens the page (with unsolicited browser downloads blocked), gets past Cloudflare if needed (rotating proxies, then clicking through the challenge), uses Vision LLM navigation mapping and the Eyes-and-Hands interaction loop to clear obstacles and capture every media URL the page loads, then downloads the main stream using the browser session's cookies.
+4. If no direct stream downloads, the Eyes-and-Hands agent drives playback to fullscreen and records either in-page via `MediaRecorder` (transferred directly via `Blob.slice` evaluation rather than `<a download>`) or via CDP Screencast when cross-origin restrictions block `captureStream()`.
+5. Long recordings (`> 1800s` / 30 minutes) have no fixed maximum cap and persist incremental `30`-minute MP4 segments under `backend/temp_storage/checkpoints/` (short videos `<= 30m` skip checkpoints cleanly), allowing interrupted or failed downloads to resume from their last timestamp via `POST /queue/{job_id}/resume` or the UI **Resume** button. Finished downloads are scanned and verified by `file_security.py` before serving.
 
 VidQ keeps a browser profile in `BROWSER_PROFILE_DIR` between sessions, so sites see a returning visitor rather than a fresh browser every time.
 
@@ -361,16 +380,14 @@ A lot of sites fight automated downloads. `yt-dlp`, `curl` and stream sniffers f
 - Unstable markup. Some players rename their CSS classes on every deploy. Others draw their controls on a canvas, with no DOM elements at all.
 - Popups and navigation. Clicking a player fires `alert()` or `confirm()` dialogs, opens new tabs or navigates away from the page.
 
-### How ComputerUse handles it
+### How Eyes-and-Hands handles it
 
-Every browser interaction goes through the `ComputerUse` interface in `backend/app/services/scraper/computer_use.py` and `playback.py`. It escalates through these steps until the video plays:
+Browser interaction goes through the state graph in `backend/app/services/scraper/playback_graph.py` paired with `ComputerUse` pointer/keyboard tools in `backend/app/services/scraper/computer_use.py`:
 
-1. Media Session API and a direct `video.play()` call, with no LLM involved, for players with standard controls.
-2. The accessibility tree (`aria_snapshot` and `get_by_role`) instead of CSS selectors. A role and name like `button[name~="Play"]` survives renamed classes, and the search covers the main frame and every child frame to dismiss consent dialogs and start playback.
-3. A vision LLM. VidQ sends a screenshot, a compact ARIA tree and cleaned-up page HTML, and the model points out the real play button among the decoys.
-4. Pixel clicks. For sandboxed iframes and canvas players, `ComputerUse` clicks viewport coordinates with `page.mouse.click(x, y)`. It aims at the largest visible video or iframe, or at coordinates the LLM suggests.
-
-Along the way, it dismisses native dialogs, closes popup tabs as soon as they open, resets when the page navigates away and retries clicks up to 10 times to get through stacked overlays. Once playback is confirmed and the player is fullscreen, VidQ injects `MediaRecorder` into the player's frame and records the stream there, out of reach of network-level blocking.
+1. **Non-UI fast kicks:** If the video is already playing via autoplay or starts immediately from `MediaSession` / `video.play()` DOM APIs, no UI clicks are needed.
+2. **Observe with Eyes:** Whenever an obstacle blocks playback (cookie/age gates, ad overlays, fake close icons, click-facade wrappers, hover bars, buffering, pre-roll countdowns), `node_inspect_page` captures the current viewport screenshot, visible on-screen clickable coordinates, ad-vs-feature `<video>` telemetry, ARIA snapshot, compact HTML, and prior failed targets, and asks the vision LLM what is on screen right now.
+3. **Act with Hands:** `ComputerUse` dispatches smooth cursor moves (`mouse.move(..., steps=8)`), physical clicks, double-clicks, hovers, keyboard presses (`Escape`, `Space`, etc.), scrolls, browser `back` navigation, waits for pre-roll countdowns, or targeted `dom_click` actions for pointer-hijacking facades. Repeated dead click targets are rejected and escalated with deeper reasoning (`think=True`).
+4. **Re-observe on every unexpected event:** Popup windows/tabs are closed immediately by `PlaybackListenerScope`, cross-origin ad redirects trigger `go_back()`, and every intermediate overlay or pre-roll transition returns straight to Vision inspection instead of blindly looping hardcoded CSS selectors. The same Eyes-and-Hands recovery and listener scope protect active recordings during `MediaRecorder` and CDP Screencast monitoring.
 
 ## License
 
