@@ -17,7 +17,7 @@ def clean_videos(db_session):
 
 
 def _fake_mp4_bytes() -> bytes:
-    return b"\x00" * 1024
+    return b"\x00\x00\x00\x14ftypisom\x00\x00\x02\x00isom\x00\x00\x00\x10moov\x00\x00\x00\x08mvhd\x00\x00\x07\xdcmdat" + b"\x00" * 2004
 
 
 def test_upload_video_creates_job(client):

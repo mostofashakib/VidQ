@@ -31,6 +31,7 @@ async def test_spoofing_providers_get_locale_and_stealth_script():
         "user_agent": "UA",
         "viewport": {"width": 1, "height": 1},
         "locale": "en-US",
+        "accept_downloads": False,
     }
     assert ctx.init_scripts == [STEALTH_JS]
 
@@ -41,5 +42,9 @@ async def test_native_fingerprint_providers_keep_the_browser_locale_and_skip_ste
 
     ctx = await pipeline._open_context(browser, user_agent="UA", viewport={"width": 1, "height": 1})
 
-    assert ctx.kwargs == {"user_agent": "UA", "viewport": {"width": 1, "height": 1}}
+    assert ctx.kwargs == {
+        "user_agent": "UA",
+        "viewport": {"width": 1, "height": 1},
+        "accept_downloads": False,
+    }
     assert ctx.init_scripts == []

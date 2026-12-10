@@ -13,6 +13,12 @@ import imageio_ffmpeg
 from bs4 import BeautifulSoup
 
 from app.config import get_settings
+from app.services.file_security import (
+    inspect_header_bytes,
+    inspect_http_headers,
+    remove_unsafe_file,
+    scan_file_for_threats,
+)
 from app.services.scraper.hls_segments import download_segments, find_disguised_segments
 from app.services.video_utils import ensure_min_quality
 
@@ -378,6 +384,10 @@ def _finalize_downloaded_mp4(out_path: str, label: str) -> str | None:
         except Exception:
             pass
         return None
+    sec = scan_file_for_threats(final_path, expected_kind="media")
+    if not sec.safe:
+        remove_unsafe_file(final_path, sec)
+        return None
     final_filename = os.path.basename(final_path)
     size_kb = os.path.getsize(final_path) // 1024
     logger.info(f"{label} succeeded: {size_kb}KB → {final_filename}")
@@ -477,10 +487,12 @@ async def _stream_ytdlp_download(
 ) -> str | None:
     """Run yt-dlp download with `--newline`, streaming percentage progress."""
     base_cmd = [*_ytdlp_exe(), *cmd[1:]] if cmd and cmd[0] == "yt-dlp" else list(cmd)
-    full_cmd = [*base_cmd, "--newline"]
+    hardening_flags = ["--no-exec", "--proto", "+https,+http,-file,-ftp", "--newline"]
     # Keep positional options before URL (cmd[-1]) cleanly
     if base_cmd and not base_cmd[-1].startswith("-"):
-        full_cmd = [*base_cmd[:-1], "--newline", base_cmd[-1]]
+        full_cmd = [*base_cmd[:-1], *hardening_flags, base_cmd[-1]]
+    else:
+        full_cmd = [*base_cmd, *hardening_flags]
     proc = await asyncio.create_subprocess_exec(
         *full_cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -651,6 +663,12 @@ async def _download_http_direct(
                         if resp.status_code >= 400:
                             break
                         ct = (resp.headers.get("content-type") or "").lower().split(";")[0].strip()
+                        cd = resp.headers.get("content-disposition") or ""
+                        hdr_scan = inspect_http_headers(str(resp.url), ct, cd)
+                        if not hdr_scan.safe:
+                            logger.warning(f"[Security] HTTP direct download blocked ({hdr_scan.reason})")
+                            _cleanup_partial_download(out_path)
+                            return None
                         if ct and not (ct.startswith("video/") or ct == "application/octet-stream"):
                             logger.debug(f"HTTP direct download skipped non-video content-type={ct!r}")
                             _cleanup_partial_download(out_path)
@@ -661,15 +679,41 @@ async def _download_http_direct(
                             # Server ignored Range header; restart cleanly at 0
                             downloaded = 0
                             mode = "wb"
+                        probe_buf = bytearray()
+                        checked_header = downloaded > 0
                         with open(part_path, mode) as f:
                             async for chunk in resp.aiter_bytes(262_144):
-                                f.write(chunk)
-                                downloaded += len(chunk)
+                                if not checked_header:
+                                    probe_buf.extend(chunk)
+                                    if len(probe_buf) < 12:
+                                        continue
+                                    magic = inspect_header_bytes(bytes(probe_buf[:512]), allow_media_only=True)
+                                    if not magic.safe:
+                                        logger.warning(
+                                            f"[Security] HTTP stream aborted on leading bytes: {magic.reason}"
+                                        )
+                                        _cleanup_partial_download(out_path)
+                                        return None
+                                    f.write(probe_buf)
+                                    downloaded += len(probe_buf)
+                                    probe_buf.clear()
+                                    checked_header = True
+                                else:
+                                    f.write(chunk)
+                                    downloaded += len(chunk)
                                 if progress_callback and total_bytes > 0:
                                     pct = min(99, max(0, int(downloaded * 100 / total_bytes)))
                                     if pct != last_pct:
                                         last_pct = pct
                                         progress_callback(pct)
+                            if not checked_header and probe_buf:
+                                magic = inspect_header_bytes(bytes(probe_buf), allow_media_only=True)
+                                if not magic.safe:
+                                    logger.warning(f"[Security] HTTP stream rejected on final header check: {magic.reason}")
+                                    _cleanup_partial_download(out_path)
+                                    return None
+                                f.write(probe_buf)
+                                downloaded += len(probe_buf)
                     if total_bytes <= 0 or downloaded >= total_bytes:
                         break
                 except (httpx.ReadTimeout, httpx.RemoteProtocolError, httpx.ConnectError) as net_exc:
@@ -1072,6 +1116,10 @@ def _convert_to_mp4(webm_path: str) -> str | None:
         except Exception:
             pass
         return None
+    in_scan = scan_file_for_threats(webm_path, expected_kind="media")
+    if not in_scan.safe:
+        remove_unsafe_file(webm_path, in_scan)
+        return None
     mp4_path = webm_path.replace(".webm", ".mp4")
     try:
         ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
@@ -1094,8 +1142,11 @@ def _convert_to_mp4(webm_path: str) -> str | None:
         if not _validate_mp4(final_path):
             logger.warning(f"Converted MP4 failed validation: {os.path.basename(final_path)}")
             return None
-        else:
-            logger.info(f"Converted to {os.path.basename(final_path)}")
+        out_scan = scan_file_for_threats(final_path, expected_kind="media")
+        if not out_scan.safe:
+            remove_unsafe_file(final_path, out_scan)
+            return None
+        logger.info(f"Converted to {os.path.basename(final_path)}")
         return final_path
     except Exception as e:
         logger.error(f"MP4 conversion failed: {e}")

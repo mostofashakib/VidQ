@@ -142,16 +142,39 @@ async def _vet_media_urls(
     return rejected, to_try, vetting
 
 
+def _guard_page_downloads(page) -> None:
+    """Cancel and delete any drive-by download triggered automatically by a page or ad script."""
+    async def _cancel_download(download) -> None:
+        suggested = getattr(download, "suggested_filename", "unknown")
+        dl_url = getattr(download, "url", "")
+        logger.warning(f"[Security] Blocked unsolicited browser download: {suggested!r} ({str(dl_url)[:100]})")
+        try:
+            await download.cancel()
+        except Exception:
+            pass
+        try:
+            await download.delete()
+        except Exception:
+            pass
+
+    if hasattr(page, "on"):
+        page.on("download", lambda d: asyncio.ensure_future(_cancel_download(d)))
+
+
 async def _open_context(browser, **kwargs):
     """
     Open a browser context dressed for the active provider. Spoofing providers
     get a fixed locale and the stealth patches; native-fingerprint providers
     pass through untouched, because both changes make Cloudflare reject them.
     """
+    kwargs.setdefault("accept_downloads", False)
     if browser.native_fingerprint:
-        return await browser.new_context(**kwargs)
-    context = await browser.new_context(locale="en-US", **kwargs)
-    await _inject_stealth(context)
+        context = await browser.new_context(**kwargs)
+    else:
+        context = await browser.new_context(locale="en-US", **kwargs)
+        await _inject_stealth(context)
+    if hasattr(context, "on"):
+        context.on("page", _guard_page_downloads)
     return context
 
 
@@ -796,7 +819,7 @@ async def run_extraction(
                 _storage_state_heavy = state_file if os.path.exists(state_file) else None
                 heavy_context = await _open_context(
                     browser,
-                    accept_downloads=True,
+                    accept_downloads=False,
                     user_agent=user_agent,
                     timezone_id="America/New_York",
                     viewport={"width": 1920, "height": 1080},
@@ -830,7 +853,7 @@ async def run_extraction(
                         url,
                         proxy_pool,
                         {
-                            "accept_downloads": True,
+                            "accept_downloads": False,
                             "user_agent": user_agent,
                             "timezone_id": "America/New_York",
                             "viewport": {"width": 1920, "height": 1080},

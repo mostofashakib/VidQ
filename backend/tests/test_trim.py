@@ -8,7 +8,7 @@ AUTH = {"Authorization": "Bearer test-token"}
 
 
 def _fake_mp4() -> bytes:
-    return b"\x00" * 2048
+    return b"\x00\x00\x00\x14ftypisom\x00\x00\x02\x00isom\x00\x00\x00\x10moov\x00\x00\x00\x08mvhd\x00\x00\x07\xdcmdat" + b"\x00" * 2004
 
 
 def _make_fake_popen(progress_lines=None):

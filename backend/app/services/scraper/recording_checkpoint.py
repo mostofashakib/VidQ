@@ -24,6 +24,7 @@ from urllib.parse import urlparse, urlunparse
 import imageio_ffmpeg
 
 from app.config import get_settings
+from app.services.file_security import remove_unsafe_file, scan_file_for_threats
 from app.services.checkpoint_store import (
     checkpoint_dir_for,
     is_manifest_stale,
@@ -259,6 +260,10 @@ def finalize_recording_segments(
     final_path = ensure_min_quality(out_path)
     if not _validate_mp4(final_path):
         logger.warning(f"[Checkpoint] Combined MP4 failed validation: {os.path.basename(final_path)}")
+        return None
+    sec = scan_file_for_threats(final_path, expected_kind="media")
+    if not sec.safe:
+        remove_unsafe_file(final_path, sec)
         return None
     return f"{settings.base_url}/temp_storage/{os.path.basename(final_path)}"
 

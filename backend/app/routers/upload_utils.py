@@ -9,6 +9,12 @@ from fastapi import HTTPException, UploadFile
 
 from app.config import get_settings
 from app.logging_utils import log_suppressed
+from app.services.file_security import (
+    is_dangerous_filename,
+    preflight_requests_media_stream,
+    remove_unsafe_file,
+    scan_file_for_threats,
+)
 from app.services.url_safety import filename_from_url, is_safe_url
 
 logger = logging.getLogger(__name__)
@@ -19,6 +25,10 @@ def save_upload_file(file: UploadFile, *, prefix: str = "") -> tuple[str, str]:
     os.makedirs(settings.temp_storage_dir, exist_ok=True)
 
     original_name = file.filename or "video.mp4"
+    bad_ext = is_dangerous_filename(original_name)
+    if bad_ext:
+        raise HTTPException(status_code=400, detail=f"Blocked unsafe upload: {bad_ext}")
+
     ext = os.path.splitext(original_name)[1] or ".mp4"
     filename = f"{prefix}{uuid.uuid4().hex}{ext}"
     file_path = os.path.join(settings.temp_storage_dir, filename)
@@ -32,6 +42,11 @@ def save_upload_file(file: UploadFile, *, prefix: str = "") -> tuple[str, str]:
         except OSError as cleanup_err:
             log_suppressed(logger, f"Could not remove partial upload {file_path}", cleanup_err, level="debug")
         raise HTTPException(status_code=500, detail=f"File upload failed: {error}")
+
+    scan = scan_file_for_threats(file_path, expected_kind="media")
+    if not scan.safe:
+        remove_unsafe_file(file_path, scan)
+        raise HTTPException(status_code=400, detail=f"Blocked unsafe upload: {scan.reason}")
 
     return file_path, original_name
 
@@ -92,12 +107,31 @@ def resolve_video_file_path(video) -> tuple[str, str]:
                 headers={"User-Agent": "Mozilla/5.0"},
             ) as r:
                 r.raise_for_status()
+                try:
+                    first_bytes, chunk_iter = preflight_requests_media_stream(r, chunk_size=65536)
+                except ValueError as sec_err:
+                    raise HTTPException(status_code=400, detail=f"Blocked unsafe remote file: {sec_err}")
+
                 with open(out_path, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=65536):
+                    if first_bytes:
+                        f.write(first_bytes)
+                    for chunk in chunk_iter:
                         if chunk:
                             f.write(chunk)
+
             if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                scan = scan_file_for_threats(out_path, expected_kind="media")
+                if not scan.safe:
+                    remove_unsafe_file(out_path, scan)
+                    raise HTTPException(status_code=400, detail=f"Blocked unsafe remote file: {scan.reason}")
                 return out_path, f"{display_name}{ext}"
+        except HTTPException:
+            if os.path.exists(out_path):
+                try:
+                    os.remove(out_path)
+                except OSError:
+                    pass
+            raise
         except Exception as exc:
             if os.path.exists(out_path):
                 try:

@@ -101,13 +101,21 @@ def test_convert_to_mp4_accepts_durationless_mediarecorder_webm(tmp_path, monkey
 
     webm_path = tmp_path / "recording.webm"
     mp4_path = tmp_path / "recording.mp4"
-    webm_path.write_bytes(b"webm-video-data" * 5000)
+    webm_path.write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * 5000)
     calls = []
 
     def fake_run(cmd, capture_output=True, text=True, timeout=None):
         calls.append(cmd)
         if "-y" in cmd and cmd[-1] == str(mp4_path):
-            mp4_path.write_bytes(b"mp4-video-data" * 5000)
+            mdat_payload = b"\x00" * 60_000
+            mp4_bytes = (
+                b"\x00\x00\x00\x14ftypisom\x00\x00\x02\x00isom"
+                b"\x00\x00\x00\x10moov\x00\x00\x00\x08mvhd"
+                + (8 + len(mdat_payload)).to_bytes(4, "big")
+                + b"mdat"
+                + mdat_payload
+            )
+            mp4_path.write_bytes(mp4_bytes)
             return SimpleNamespace(stderr="", returncode=0)
         if cmd[-1] == str(webm_path):
             return SimpleNamespace(

@@ -16,7 +16,7 @@ FAKE_TRANSLATED_SRT = "1| Hello\n2| Nice to meet you\n"
 
 
 def _fake_mp4() -> bytes:
-    return b"\x00" * 2048
+    return b"\x00\x00\x00\x14ftypisom\x00\x00\x02\x00isom\x00\x00\x00\x10moov\x00\x00\x00\x08mvhd\x00\x00\x07\xdcmdat" + b"\x00" * 2004
 
 
 def _fake_extract_audio(job, video_path, audio_path):

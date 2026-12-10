@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db, Video, create_video_record
 from app.models import VideoCreate, VideoOut, DEFAULT_CATEGORY, FORBIDDEN_URL_MSG
 from app.routers.auth import verify_token
+from app.services.file_security import preflight_requests_media_stream, scan_file_for_threats
 from app.services.url_safety import is_safe_url, filename_from_url
 from app.logging_utils import get_logger, log_suppressed
 from typing import List, Optional
@@ -165,6 +166,9 @@ def download_video(video_id: int, db: Session = Depends(get_db), token: str = De
         filename = filename_from_url(video_url)
         filepath = os.path.join(settings.temp_storage_dir, filename)
         if os.path.exists(filepath):
+            scan = scan_file_for_threats(filepath, expected_kind="media")
+            if not scan.safe:
+                raise HTTPException(status_code=403, detail=f"Blocked unsafe file: {scan.reason}")
             ext = filename.rsplit(".", 1)[-1] if "." in filename else "mp4"
             return FileResponse(
                 filepath,
@@ -177,18 +181,33 @@ def download_video(video_id: int, db: Session = Depends(get_db), token: str = De
         ext_filename = filename_from_url(video_url)
         ext = ext_filename.rsplit(".", 1)[-1] if "." in ext_filename else "mp4"
 
+        try:
+            r = requests.get(
+                video_url, stream=True, timeout=PROXY_DOWNLOAD_TIMEOUT_SECS,
+                headers={"User-Agent": random.choice(USER_AGENTS)},
+            )
+            r.raise_for_status()
+        except Exception as exc:
+            logger.error(f"Proxy download error for video {video_id}: {exc}")
+            raise HTTPException(status_code=502, detail=f"Failed to fetch upstream video: {exc}")
+
+        try:
+            first_bytes, chunk_iter = preflight_requests_media_stream(r, chunk_size=65536)
+        except ValueError as sec_err:
+            r.close()
+            raise HTTPException(status_code=400, detail=f"Blocked unsafe upstream payload: {sec_err}")
+
         def _stream():
             try:
-                with requests.get(
-                    video_url, stream=True, timeout=PROXY_DOWNLOAD_TIMEOUT_SECS,
-                    headers={"User-Agent": random.choice(USER_AGENTS)},
-                ) as r:
-                    r.raise_for_status()
-                    for chunk in r.iter_content(chunk_size=65536):
-                        if chunk:
-                            yield chunk
+                if first_bytes:
+                    yield first_bytes
+                for chunk in chunk_iter:
+                    if chunk:
+                        yield chunk
             except Exception as exc:
-                logger.error(f"Proxy download error for video {video_id}: {exc}")
+                logger.error(f"Proxy download stream error for video {video_id}: {exc}")
+            finally:
+                r.close()
 
         return StreamingResponse(
             _stream(),

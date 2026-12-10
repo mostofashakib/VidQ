@@ -168,6 +168,10 @@ class Settings:
         # Optional SearXNG instance URL for aggregated privacy/alternative web search
         self.searxng_url: str = os.getenv("SEARXNG_URL", "").strip().rstrip("/")
 
+        # Security verification for all downloaded/uploaded/proxied media files
+        self.malware_scan_enabled: bool = _get_bool_env("MALWARE_SCAN_ENABLED", default=True)
+        self.clamav_mode: str = _get_choice_env("CLAMAV_MODE", ("auto", "required", "off"), default="auto")
+
         if not self.database_url:
             raise ValueError("Missing required environment variable: DATABASE_URL")
 settings = Settings()
