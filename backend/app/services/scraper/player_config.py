@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import logging
 import re
 from dataclasses import dataclass
@@ -38,14 +39,14 @@ from app.services.url_safety import is_safe_url
 logger = logging.getLogger("VideoScraper")
 
 _MEDIA_SUFFIXES = (".m3u8", ".mp4", ".mpd", ".webm")
-_QUOTED_RE = re.compile(r"""["']([^"'\s<>]+)["']""")
+_QUOTED_RE = re.compile(r'"([^"<>]*)"|\'([^\'<>]*)\'')
 _IFRAME_URL_RE = re.compile(r"""["']iframe_url["']\s*:\s*["']([^"'\s]+)["']""")
 _CFG_KEYS_RE = re.compile(r"""\bkeys\s*:\s*\[([^\]]+)\]""")
 _CFG_RTYPE_RE = re.compile(r"""\brtype\s*:\s*['"]([A-Za-z0-9_-]+)['"]""")
 _CFG_BASE_RE = re.compile(r"""\bbase\s*:\s*['"]([^'"]+)['"]""")
 _TOKEN_ITEM_RE = re.compile(r"""['"]([A-Za-z0-9_-]+)['"]""")
 _PACKED_MARKER = "p,a,c,k,e,"
-_MAX_FRAMES = 3
+_MAX_FRAMES = 10
 _MAX_GATEWAY_HOPS = 2
 _API_RESOURCE_TYPES = frozenset({"fetch", "xhr"})
 _API_CONTENT_TYPES = ("application/json", "text/plain", "text/json")
@@ -98,7 +99,9 @@ def _media_urls_in_text(text: str, base_url: str) -> list[str]:
     cleaned = text.replace("\\/", "/")
     found: dict[str, None] = {}
     for m in _QUOTED_RE.finditer(cleaned):
-        raw = m.group(1)
+        raw = m.group(1) if m.group(1) is not None else m.group(2)
+        if not raw or any(ch.isspace() for ch in raw):
+            continue
         raw_clean = raw.strip().lower()
         if not raw_clean or raw_clean in _MEDIA_SUFFIXES or raw_clean.lstrip("/") in _MEDIA_SUFFIXES:
             continue
@@ -190,13 +193,67 @@ def _extract_gateway_redirect(html: str, page_url: str) -> str | None:
     return None
 
 
+_DEFERRED_JSON_ATTRS = frozenset({
+    "data-servers", "data-mirrors", "data-embeds", "data-players", "data-sources",
+})
+_DEFERRED_URL_ATTRS = frozenset({
+    "data-embed", "data-iframe", "data-player", "data-player-url",
+})
+
+
+def _extract_urls_from_json(node, page_url: str, targets: dict[str, None], depth: int = 0) -> None:
+    if depth > 4:
+        return
+    if isinstance(node, list):
+        for item in node:
+            _extract_urls_from_json(item, page_url, targets, depth + 1)
+    elif isinstance(node, dict):
+        kind = str(node.get("t") or node.get("type") or "").strip().lower()
+        if not kind or kind in ("iframe", "embed"):
+            for key in ("u", "url", "src", "embed"):
+                val = node.get(key)
+                if isinstance(val, str) and val.strip():
+                    resolved = urljoin(page_url, val.strip())
+                    if resolved.startswith("http") and not _is_ad_video_url(resolved):
+                        targets.setdefault(resolved)
+        for val in node.values():
+            if isinstance(val, (list, dict)):
+                _extract_urls_from_json(val, page_url, targets, depth + 1)
+
+
+def _deferred_frame_targets(soup: BeautifulSoup, page_url: str) -> list[str]:
+    """Extract mirror/embed URLs stored in lazy `data-*` JSON lists or embed attributes."""
+    targets: dict[str, None] = {}
+    for tag in soup.find_all(True):
+        attrs = getattr(tag, "attrs", None) or {}
+        for attr, raw in attrs.items():
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            attr_l = attr.lower()
+            val = raw.strip()
+            if attr_l in _DEFERRED_JSON_ATTRS or (attr_l.startswith("data-") and val.startswith(("[", "{"))):
+                try:
+                    parsed = json.loads(val)
+                except ValueError:
+                    continue
+                _extract_urls_from_json(parsed, page_url, targets)
+            elif attr_l in _DEFERRED_URL_ATTRS:
+                resolved = urljoin(page_url, val)
+                if resolved.startswith("http") and not _is_ad_video_url(resolved):
+                    targets.setdefault(resolved)
+    return list(targets)
+
+
 def player_frames(html: str, page_url: str) -> list[str]:
     """Absolute iframe sources and encoded facade targets that could hold a player."""
+    soup = BeautifulSoup(html, "html.parser")
     frames: dict[str, None] = {}
-    for iframe in BeautifulSoup(html, "html.parser").find_all("iframe"):
+    for iframe in soup.find_all("iframe"):
         src = urljoin(page_url, (iframe.get("src") or iframe.get("data-src") or "").strip())
         if src.startswith("http") and not _is_ad_video_url(src):
             frames.setdefault(src)
+    for target in _deferred_frame_targets(soup, page_url):
+        frames.setdefault(target)
     for target in _encoded_iframe_targets(html, page_url):
         frames.setdefault(target)
     return list(frames)
@@ -269,7 +326,11 @@ async def find_player_streams(
         streams = [PlayerStream(url=u, player_page=final_url) for u in player_sources(html, final_url)]
         if not streams:
             for frame_url in player_frames(html, final_url)[:_MAX_FRAMES]:
-                frame = await _fetch_resolved_frame(client, frame_url, final_url, user_agent)
+                try:
+                    frame = await _fetch_resolved_frame(client, frame_url, final_url, user_agent)
+                except httpx.HTTPError as exc:
+                    logger.debug(f"Skipping unreachable player frame {frame_url[:80]}: {exc}")
+                    continue
                 if frame:
                     frame_final, frame_html = frame
                     streams += [PlayerStream(url=u, player_page=frame_final)

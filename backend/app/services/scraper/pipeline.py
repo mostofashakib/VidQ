@@ -98,7 +98,7 @@ logger = logging.getLogger("VideoScraper")
 _settings = get_settings()
 
 _RECORD_DURATION_PAD_SECONDS = 2
-_MAX_PLAYER_STREAMS = 6  # player-config streams tried before the browser
+_MAX_PLAYER_STREAMS = 12  # player-config streams tried before the browser
 _MAX_CANDIDATES = 8  # media URLs probed per page
 _MAX_API_BODY_BYTES = 1_000_000  # player API answers are small; skip anything larger
 
@@ -580,12 +580,16 @@ async def run_extraction(
                 seen_media.add(direct_video_url_llm)
 
             # ── Vision-guided (Eyes & Hands) mount/playback when LLM is present; legacy heuristics only otherwise ──
+            playback_started = False
             if llm_manager:
                 if await _is_playing(page) or await _has_non_ad_video(page):
                     logger.info("Fast Pass: media already active — skipping agentic interact.")
+                    playback_started = True
                 else:
-                    await _agentic_interact(
-                        page, llm_manager, max_attempts=6, extract_only=True
+                    playback_started = bool(
+                        await _agentic_interact(
+                            page, llm_manager, max_attempts=6, extract_only=True
+                        )
                     )
                 # Give the player time to request the video stream after clicking play.
                 # HLS/DASH manifests triggered by the click will appear in network_urls
@@ -598,6 +602,7 @@ async def run_extraction(
                         if sel and await _try_click(page, sel):
                             break
                 await asyncio.sleep(3.0)
+                playback_started = await _is_playing(page) or await _has_non_ad_video(page)
 
             # ── Read every DOM <video> with the evidence used to spot ads ──
             dom_elements: list[VideoElement] = []
@@ -663,9 +668,14 @@ async def run_extraction(
                 f"{' trusted' if to_try and to_try[0].trusted else ''}"
             )
             if vetting.only_trailers:
-                raise RuntimeError(
-                    "Only a trailer is available on this page: every video file is far "
-                    f"shorter than the stated ~{declared_video_duration:.0f}s."
+                if playback_started:
+                    raise RuntimeError(
+                        "Only a trailer is available on this page: every video file is far "
+                        f"shorter than the stated ~{declared_video_duration:.0f}s."
+                    )
+                logger.warning(
+                    "Saw only short preview/trailer URLs without confirmed playback; "
+                    "continuing to yt-dlp / Heavy Pass."
                 )
             for candidate in vetting.kept:
                 cand_url = candidate.url

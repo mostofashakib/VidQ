@@ -458,7 +458,63 @@ async def test_ytdlp_download_streams_newline_percentage_progress(monkeypatch, t
 
     assert res == "http://test/yt.mp4"
     assert "--newline" in observed_cmds[0]
+    assert "--no-exec" in observed_cmds[0]
+    assert "--proto" not in observed_cmds[0]
     assert updates == [0, 42, 99, 100]
+
+
+@pytest.mark.asyncio
+async def test_download_embed_video_passes_user_agent_and_falls_back_to_http(monkeypatch, tmp_path):
+    monkeypatch.setattr(media._settings, "temp_storage_dir", str(tmp_path))
+    monkeypatch.setattr(media, "probe_remote_duration", lambda *a, **k: 600.0)
+
+    ffmpeg_cmds = []
+    http_calls = []
+
+    async def fake_ffmpeg(cmd, out_path, **kwargs):
+        ffmpeg_cmds.append(list(cmd))
+        return None
+
+    async def fake_http(video_url, referer, user_agent, out_path, progress_callback=None):
+        http_calls.append((video_url, referer, user_agent))
+        return "http://test/temp_storage/direct.mp4"
+
+    monkeypatch.setattr(media, "_stream_ffmpeg_download", fake_ffmpeg)
+    monkeypatch.setattr(media, "_download_http_direct", fake_http)
+
+    result = await media._download_embed_video(
+        "https://cdn.example/v/movie.mp4",
+        referer="https://embed.example/",
+        user_agent="TestUA/1.0",
+    )
+
+    assert result == "http://test/temp_storage/direct.mp4"
+    assert "-user_agent" in ffmpeg_cmds[0]
+    assert ffmpeg_cmds[0][ffmpeg_cmds[0].index("-user_agent") + 1] == "TestUA/1.0"
+    assert http_calls == [("https://cdn.example/v/movie.mp4", "https://embed.example/", "TestUA/1.0")]
+
+
+@pytest.mark.asyncio
+async def test_download_embed_video_unwraps_disguised_hls(monkeypatch, tmp_path):
+    monkeypatch.setattr(media._settings, "temp_storage_dir", str(tmp_path))
+    monkeypatch.setattr(media, "probe_remote_duration", lambda *a, **k: None)
+
+    async def fake_find(client, url):
+        return ["https://img.example/s1.image"]
+
+    async def fake_unwrap(client, urls, timeout_s, progress_callback=None):
+        assert urls == ["https://img.example/s1.image"]
+        return "http://test/temp_storage/unwrapped.mp4"
+
+    monkeypatch.setattr(media, "find_disguised_segments", fake_find)
+    monkeypatch.setattr(media, "_download_unwrapped_hls", fake_unwrap)
+
+    result = await media._download_embed_video(
+        "https://cdn.example/hls/master.m3u8",
+        referer="https://embed.example/",
+        user_agent="UA",
+    )
+    assert result == "http://test/temp_storage/unwrapped.mp4"
 
 
 # ── yt-dlp page fast path: ad clips from the generic extractor ───────────────

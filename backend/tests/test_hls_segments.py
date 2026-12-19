@@ -168,3 +168,62 @@ async def test_download_segments_fails_on_a_missing_segment(tmp_path):
     async with _client(routes) as client:
         with pytest.raises(httpx.HTTPStatusError):
             await download_segments(client, urls, str(tmp_path / "out.ts"))
+
+
+@pytest.mark.asyncio
+async def test_download_segments_falls_back_to_sibling_variant_and_retries_403(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.services.scraper.hls_segments.asyncio.sleep", lambda *a: _noop())
+    master = (
+        "#EXTM3U\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720\nhigh.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=600000,RESOLUTION=852x480\nlow.m3u8\n"
+    )
+    high = "#EXTM3U\n#EXTINF:10,\nh1.png\n#EXTINF:10,\nh2.png\n#EXTINF:10,\nh3.png\n"
+    low = "#EXTM3U\n#EXTINF:10,\nl1.png\n#EXTINF:10,\nl2.png\n#EXTINF:10,\nl3.png\n"
+    attempts = {"h2": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("master.m3u8"):
+            return httpx.Response(200, text=master)
+        if url.endswith("high.m3u8"):
+            return httpx.Response(200, text=high)
+        if url.endswith("low.m3u8"):
+            return httpx.Response(200, text=low)
+        if url.endswith("h1.png"):
+            return httpx.Response(200, content=PNG_DECOY + _ts_packets(3, 1))
+        if url.endswith("h2.png"):
+            attempts["h2"] += 1
+            if attempts["h2"] == 1:
+                return httpx.Response(403)
+            return httpx.Response(200, content=PNG_DECOY + _ts_packets(3, 2))
+        if url.endswith("l3.png"):
+            return httpx.Response(200, content=PNG_DECOY + _ts_packets(3, 3))
+        return httpx.Response(404)
+
+    out = tmp_path / "out.ts"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        segs = await find_disguised_segments(client, "https://cdn.example/master.m3u8")
+        assert segs is not None
+        await download_segments(client, segs, str(out), fallback_variants=segs.fallbacks)
+
+    assert attempts["h2"] == 2
+    assert out.read_bytes() == _ts_packets(3, 1) + _ts_packets(3, 2) + _ts_packets(3, 3)
+
+
+@pytest.mark.asyncio
+async def test_download_segments_allows_sparse_gaps_only_when_enabled(tmp_path):
+    urls = [f"https://img.example/s{i}" for i in range(25)]
+    routes = {u: PNG_DECOY + _ts_packets(3, i) for i, u in enumerate(urls) if i != 12}
+    out = tmp_path / "sparse.ts"
+
+    async with _client(routes) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            await download_segments(client, urls, str(out))
+        await download_segments(client, urls, str(out), allow_sparse_gaps=True)
+
+    assert out.read_bytes() == b"".join(_ts_packets(3, i) for i in range(25) if i != 12)
+
+
+async def _noop():
+    return None

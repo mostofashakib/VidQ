@@ -19,7 +19,7 @@ from app.services.file_security import (
     remove_unsafe_file,
     scan_file_for_threats,
 )
-from app.services.scraper.hls_segments import download_segments, find_disguised_segments
+from app.services.scraper.hls_segments import DisguisedStream, download_segments, find_disguised_segments
 from app.services.video_utils import ensure_min_quality
 
 logger = logging.getLogger("VideoScraper")
@@ -487,7 +487,7 @@ async def _stream_ytdlp_download(
 ) -> str | None:
     """Run yt-dlp download with `--newline`, streaming percentage progress."""
     base_cmd = [*_ytdlp_exe(), *cmd[1:]] if cmd and cmd[0] == "yt-dlp" else list(cmd)
-    hardening_flags = ["--no-exec", "--proto", "+https,+http,-file,-ftp", "--newline"]
+    hardening_flags = ["--no-exec", "--newline"]
     # Keep positional options before URL (cmd[-1]) cleanly
     if base_cmd and not base_cmd[-1].startswith("-"):
         full_cmd = [*base_cmd[:-1], *hardening_flags, base_cmd[-1]]
@@ -740,27 +740,49 @@ async def _download_http_direct(
         return None
 
 
-async def _download_embed_video(
+async def _download_media_stream(
     video_url: str,
     referer: str,
-    user_agent: str = "",
-    timeout_s: int = 300,
+    user_agent: str,
+    *,
+    budget_s: float,
+    total_duration_s: float | None = None,
+    cookies: str = "",
     progress_callback=None,
+    try_http_before_ffmpeg: bool = False,
+    ffmpeg_label: str = "ffmpeg download",
+    ytdlp_label: str = "yt-dlp download",
+    ytdlp_format: str = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
 ) -> str | None:
     """
-    Download a direct embed video using ffmpeg (mp4/webm/m3u8) with HTTP stream & yt-dlp fallbacks.
-    Each attempt gets timeout_s plus the video's length so paced CDNs are not cut off.
-    Returns a localhost URL or None on failure.
+    Unified media download pipeline:
+      1. Unwrap decoy-prefixed HLS segments when `video_url` is a disguised playlist.
+      2. Direct HTTP streaming for non-manifest files (up front when length is unknown, or as fallback).
+      3. FFmpeg stream copy (`-c copy`) with consistent `-user_agent`, `-headers`, and `-cookies`.
+      4. `yt-dlp` fallback for tokenized/auth-gated streams.
     """
     storage = _settings.temp_storage_dir
     os.makedirs(storage, exist_ok=True)
-    length = await asyncio.to_thread(probe_remote_duration, video_url, referer, user_agent)
-    budget_s = _download_budget_s(timeout_s, length)
 
     v_lower = video_url.lower()
     r_path = urlparse(video_url).path.rstrip("/").lower()
     is_manifest = r_path.endswith((".m3u8", ".mpd")) or "m3u8" in v_lower
-    if length is None and not is_manifest:
+    if is_manifest:
+        unwrapped_url, handled, manifest_unreachable = await _try_unwrapped_hls_download(
+            video_url,
+            referer,
+            user_agent,
+            budget_s,
+            progress_callback=progress_callback,
+            cookies=cookies,
+        )
+        if handled:
+            return unwrapped_url
+        if manifest_unreachable and total_duration_s is None:
+            logger.warning(f"Manifest unreachable, capping fallback timeout: {video_url[:100]}")
+            budget_s = min(budget_s, 30)
+
+    if try_http_before_ffmpeg and not is_manifest:
         out_path = os.path.join(storage, f"{uuid.uuid4().hex}.mp4")
         direct_url = await _download_http_direct(
             video_url, referer, user_agent, out_path, progress_callback=progress_callback
@@ -774,62 +796,92 @@ async def _download_embed_video(
     except Exception:
         pass
 
-    # ── Primary: ffmpeg stream-copy (fast, handles m3u8 + direct video) ──────
     if ffmpeg_exe:
         out_path = os.path.join(storage, f"{uuid.uuid4().hex}.mp4")
-        ffmpeg_headers = f"Referer: {referer}\r\n"
-        if user_agent:
-            ffmpeg_headers += f"User-Agent: {user_agent}\r\n"
         cmd = [
             ffmpeg_exe, "-y",
-            "-headers", ffmpeg_headers,
+            *(["-user_agent", user_agent] if user_agent else []),
+            "-headers", f"Referer: {referer}\r\n",
+            *(["-cookies", cookies] if cookies else []),
             "-i", video_url,
             "-c", "copy",
             "-progress", "pipe:1",
             "-nostats",
             out_path,
         ]
-        logger.info(f"ffmpeg embed download: {video_url[:100]}")
+        logger.info(f"{ffmpeg_label}: {video_url[:100]}")
         try:
             url = await _stream_ffmpeg_download(
                 cmd,
                 out_path,
                 timeout_s=budget_s,
-                total_duration_s=length,
+                total_duration_s=total_duration_s,
                 progress_callback=progress_callback,
-                label="ffmpeg embed download",
+                label=ffmpeg_label,
             )
             if url:
                 return url
         except Exception as e:
-            logger.warning(f"ffmpeg embed download error: {e}")
+            logger.warning(f"{ffmpeg_label} error: {e}")
 
-    # ── Fallback: yt-dlp (handles auth-gated HLS, encrypted segments, etc.) ──
+    if not try_http_before_ffmpeg and not is_manifest:
+        out_path = os.path.join(storage, f"{uuid.uuid4().hex}.mp4")
+        direct_url = await _download_http_direct(
+            video_url, referer, user_agent, out_path, progress_callback=progress_callback
+        )
+        if direct_url:
+            return direct_url
+
     out_path = os.path.join(storage, f"{uuid.uuid4().hex}.mp4")
     ytdlp_cmd = [
         "yt-dlp",
         "--no-playlist",
         "--merge-output-format", "mp4",
-        "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+        "-f", ytdlp_format,
+        *(["--user-agent", user_agent] if user_agent else []),
         "--add-header", f"Referer:{referer}",
         "-o", out_path,
+        video_url,
     ]
-    if user_agent:
-        ytdlp_cmd += ["--user-agent", user_agent]
-    ytdlp_cmd.append(video_url)
-
-    logger.info(f"yt-dlp embed fallback: {video_url[:100]}")
+    logger.info(f"{ytdlp_label}{' manifest' if (ytdlp_label == 'yt-dlp' and is_manifest) else ''}: {video_url[:100]}")
     try:
         return await _stream_ytdlp_download(
             ytdlp_cmd,
             out_path,
             timeout_s=budget_s,
             progress_callback=progress_callback,
-            label="yt-dlp embed fallback",
+            label=ytdlp_label,
         )
     except Exception as e:
-        logger.warning(f"yt-dlp embed fallback error: {e}")
+        logger.warning(f"{ytdlp_label} error: {e}")
     return None
+
+
+async def _download_embed_video(
+    video_url: str,
+    referer: str,
+    user_agent: str = "",
+    timeout_s: int = 300,
+    progress_callback=None,
+) -> str | None:
+    """
+    Download a direct embed video using ffmpeg (mp4/webm/m3u8) with HTTP stream & yt-dlp fallbacks.
+    Each attempt gets timeout_s plus the video's length so paced CDNs are not cut off.
+    Returns a localhost URL or None on failure.
+    """
+    length = await asyncio.to_thread(probe_remote_duration, video_url, referer, user_agent)
+    budget_s = _download_budget_s(timeout_s, length)
+    return await _download_media_stream(
+        video_url,
+        referer,
+        user_agent,
+        budget_s=budget_s,
+        total_duration_s=length,
+        progress_callback=progress_callback,
+        try_http_before_ffmpeg=(length is None),
+        ffmpeg_label="ffmpeg embed download",
+        ytdlp_label="yt-dlp embed fallback",
+    )
 
 
 def _download_budget_s(base_s: float, total_duration_s: float | None) -> float:
@@ -851,84 +903,58 @@ async def _download_video_direct(
     cookies: str = "",
 ) -> str | None:
     """
-    Download video_url. Tries ffmpeg first (fast stream-copy); falls back to
-    yt-dlp for m3u8/DASH URLs where ffmpeg fails due to token refresh or
-    segment encryption. `cookies` (from `_ffmpeg_cookies`) lets ffmpeg reuse
-    the browser session's Cloudflare clearance.
+    Download video_url. Tries disguised HLS / ffmpeg stream-copy first, then
+    HTTP stream and yt-dlp fallbacks for tokenized or auth-gated URLs.
     """
-    timeout_s = _download_budget_s(timeout_s, total_duration_s)
-    storage = _settings.temp_storage_dir
-    os.makedirs(storage, exist_ok=True)
+    budget_s = _download_budget_s(timeout_s, total_duration_s)
+    return await _download_media_stream(
+        video_url,
+        referer,
+        user_agent,
+        budget_s=budget_s,
+        total_duration_s=total_duration_s,
+        cookies=cookies,
+        progress_callback=progress_callback,
+        try_http_before_ffmpeg=False,
+        ffmpeg_label="ffmpeg direct download",
+        ytdlp_label="yt-dlp download",
+    )
 
-    # Segments hidden behind a decoy header defeat both ffmpeg and yt-dlp,
-    # so those streams are fetched and unwrapped here instead.
-    if "m3u8" in video_url.lower():
-        headers = {"Referer": referer, "User-Agent": user_agent}
-        async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=30) as client:
-            segment_urls = await find_disguised_segments(client, video_url)
-            if segment_urls:
-                return await _download_unwrapped_hls(
-                    client, segment_urls, timeout_s, progress_callback,
-                )
 
-    try:
-        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-        out_path = os.path.join(storage, f"{uuid.uuid4().hex}.mp4")
-        cmd = [
-            ffmpeg_exe, "-y",
-            "-user_agent", user_agent,
-            "-headers", f"Referer: {referer}\r\n",
-            *(["-cookies", cookies] if cookies else []),
-            "-i", video_url,
-            "-c", "copy",
-            "-progress", "pipe:1",
-            "-nostats",
-            out_path,
-        ]
-        logger.info(f"ffmpeg direct download: {video_url[:100]}")
-        url = await _stream_ffmpeg_download(
-            cmd,
-            out_path,
-            timeout_s=timeout_s,
-            total_duration_s=total_duration_s,
-            progress_callback=progress_callback,
-            label="ffmpeg download",
-        )
-        if url:
-            return url
-    except Exception as e:
-        logger.warning(f"ffmpeg download error: {e}")
-
-    # yt-dlp fallback — handles tokenized HLS/DASH and CDN URLs that ffmpeg
-    # can't authenticate.  Always triggered after ffmpeg failure so that auth-
-    # gated direct MP4s and encrypted HLS segments both get a second chance.
-    v_lower = video_url.lower()
-    r_path = urlparse(video_url).path.lower()
-    is_manifest = r_path.endswith(".m3u8") or r_path.endswith(".mpd") or "m3u8" in v_lower
-    logger.info(f"yt-dlp {'manifest' if is_manifest else 'direct'} fallback: {video_url[:100]}")
-    try:
-        out_path = os.path.join(storage, f"{uuid.uuid4().hex}.mp4")
-        cmd = [
-            "yt-dlp",
-            "--no-playlist",
-            "--merge-output-format", "mp4",
-            "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-            "--user-agent", user_agent,
-            "--add-header", f"Referer:{referer}",
-            "-o", out_path,
-            video_url,
-        ]
-        return await _stream_ytdlp_download(
-            cmd,
-            out_path,
-            timeout_s=timeout_s,
-            progress_callback=progress_callback,
-            label="yt-dlp download",
-        )
-    except Exception as e:
-        logger.warning(f"yt-dlp download error: {e}")
-
-    return None
+async def _try_unwrapped_hls_download(
+    video_url: str,
+    referer: str,
+    user_agent: str,
+    timeout_s: float,
+    progress_callback=None,
+    cookies: str = "",
+) -> tuple[str | None, bool, bool]:
+    """
+    Attempt disguised-segment HLS download if `video_url` hides TS packets behind decoys.
+    Returns (downloaded_url_or_None, disguised_stream_handled, manifest_unreachable).
+    """
+    headers = {"Referer": referer}
+    if user_agent:
+        headers["User-Agent"] = user_agent
+    if cookies:
+        headers["Cookie"] = cookies
+    async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=20) as client:
+        segment_urls = await find_disguised_segments(client, video_url)
+        if segment_urls:
+            dl_url = await _download_unwrapped_hls(
+                client,
+                segment_urls,
+                timeout_s,
+                progress_callback,
+            )
+            return dl_url, True, False
+        try:
+            await client.get(video_url, timeout=10)
+        except (httpx.TimeoutException, httpx.ConnectError):
+            return None, False, True
+        except httpx.HTTPError:
+            pass
+        return None, False, False
 
 
 async def _download_unwrapped_hls(
@@ -943,11 +969,21 @@ async def _download_unwrapped_hls(
     ts_path = os.path.join(storage, f"{stem}.ts")
     out_path = os.path.join(storage, f"{stem}.mp4")
     logger.info(f"Unwrapped HLS download: {len(segment_urls)} segments")
-    try:
-        await asyncio.wait_for(
-            download_segments(client, segment_urls, ts_path, progress_callback),
-            timeout=timeout_s,
+    fallbacks = segment_urls.fallbacks if isinstance(segment_urls, DisguisedStream) else None
+    dl_coro = (
+        download_segments(
+            client,
+            segment_urls,
+            ts_path,
+            progress_callback,
+            fallback_variants=fallbacks,
+            allow_sparse_gaps=True,
         )
+        if isinstance(segment_urls, DisguisedStream)
+        else download_segments(client, segment_urls, ts_path, progress_callback)
+    )
+    try:
+        await asyncio.wait_for(dl_coro, timeout=timeout_s)
         cmd = [
             imageio_ffmpeg.get_ffmpeg_exe(), "-y",
             "-f", "mpegts",

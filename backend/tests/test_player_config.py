@@ -324,3 +324,54 @@ def test_player_sources_reads_trailing_slash_mp4_and_skips_tracking_and_postfix(
     assert player_sources(html, PAGE) == [
         "https://cdn.example/get_file/1/real/video.mp4/?v-acctoken=good"
     ]
+
+
+def test_player_frames_extracts_lazy_data_servers_and_skips_ads():
+    html = """
+    <section class="hlm" data-servers='[{"u":"https:\\/\\/embed.example\\/e\\/abc","t":"iframe","l":"One"},{"u":"https:\\/\\/ads.doubleclick.net\\/ad","t":"iframe"},{"u":"https:\\/\\/embed2.example\\/v\\/1","t":"direct"}]'></section>
+    """
+    assert player_frames(html, PAGE) == ["https://embed.example/e/abc"]
+
+
+def test_player_sources_handles_spaces_in_sibling_quoted_strings():
+    html = '<script>Core.furl=" ";Core.wurl="//cdn.example/v2/stream.mp4?s=tok";</script>'
+    assert player_sources(html, PAGE) == ["https://cdn.example/v2/stream.mp4?s=tok"]
+
+
+def test_player_frames_extracts_generic_deferred_attributes():
+    html = """
+    <div data-mirrors='[{"url":"https://mirror.example/e/1","type":"iframe"}]'
+         data-embed="https://embed3.example/e/2"></div>
+    """
+    assert player_frames(html, PAGE) == [
+        "https://mirror.example/e/1",
+        "https://embed3.example/e/2",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_find_player_streams_continues_past_unreachable_frames():
+    article = (
+        '<iframe src="https://dead.example/e/1"></iframe>'
+        '<iframe src="https://gone.example/e/2"></iframe>'
+        '<iframe src="https://good.example/e/3"></iframe>'
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == PAGE:
+            return httpx.Response(200, text=article, headers={"content-type": "text/html"})
+        if url == "https://dead.example/e/1":
+            raise httpx.ConnectTimeout("mirror 1 timed out", request=request)
+        if url == "https://gone.example/e/2":
+            return httpx.Response(503, text="unavailable", headers={"content-type": "text/html"})
+        if url == "https://good.example/e/3":
+            return httpx.Response(200, text=PACKED, headers={"content-type": "text/html"})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        found = await find_player_streams(PAGE, "UA", client=client)
+
+    assert [(s.url, s.player_page) for s in found.streams] == [
+        ("https://cdn.example/hls/abc/master.m3u8?t=x", "https://good.example/e/3"),
+    ]
