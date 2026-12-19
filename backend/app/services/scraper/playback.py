@@ -884,6 +884,7 @@ async def _agentic_interact(
     llm_manager,
     max_attempts: int = 7,
     extract_only: bool = False,
+    initial_history: list[str] | None = None,
 ) -> bool:
     """
     Eyes-and-Hands playback loop backed by PlaybackGraph (FSM).
@@ -911,7 +912,12 @@ async def _agentic_interact(
         goal_reached_fn=_fast_pass_ready if extract_only else None,
         skip_fullscreen=extract_only,
     )
-    state = PlaybackState(page=page, llm_manager=llm_manager, max_attempts=max_attempts)
+    state = PlaybackState(
+        page=page,
+        llm_manager=llm_manager,
+        max_attempts=max_attempts,
+        attempt_history=list(initial_history or ()),
+    )
     return await graph.run(state)
 
 

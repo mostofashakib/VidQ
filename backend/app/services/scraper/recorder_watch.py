@@ -446,7 +446,7 @@ async def _recover_paused_or_stalled(
     target_frame: Any,
     selector: str,
     llm_manager: Any | None,
-) -> None:
+) -> Any:
     """Wake paused/blocked playback via non-UI video.play(), then Eyes+Hands agent."""
     try:
         unpaused = await target_frame.evaluate(f'''async () => {{
@@ -461,20 +461,29 @@ async def _recover_paused_or_stalled(
         }}''')
         if unpaused:
             logger.info("[MediaRecorder] Playback resumed via JS wake-up.")
-            return
+            return target_frame
     except Exception:
         pass
 
     if llm_manager:
         try:
-            recovered = await _agentic_interact(heavy_page, llm_manager, max_attempts=3)
+            recovered = await _agentic_interact(
+                heavy_page,
+                llm_manager,
+                max_attempts=5,
+                initial_history=[
+                    "Previous player stalled or failed to advance frames — "
+                    "if another server/mirror link exists on the page, switch to the next untried one."
+                ],
+            )
             logger.info(f"[MediaRecorder] Eyes+Hands stall recovery finished (resumed={recovered}).")
-            return
+            return await pick_recording_target_frame(heavy_page)
         except Exception as exc:
             logger.warning(f"[MediaRecorder] Eyes+Hands recovery error: {exc}")
 
     await activate_player_facades(heavy_page, wait_timeout_s=2.0, max_hops=1)
     await _try_direct_play(heavy_page, max_click_retries=1, allow_pixel_fallback=True)
+    return await pick_recording_target_frame(heavy_page)
 
 
 _WEBM_EXTRACT_SLICE_BYTES = 1_048_576
@@ -747,7 +756,9 @@ async def watch_mediarecorder(
                 was_stuck = True
                 break
             if decision == "recover":
-                await _recover_paused_or_stalled(heavy_page, target_frame, main_selector, llm_manager)
+                target_frame = await _recover_paused_or_stalled(
+                    heavy_page, target_frame, main_selector, llm_manager
+                )
 
             if (
                 checkpoint_dir is not None

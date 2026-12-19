@@ -167,6 +167,7 @@ async def _collect_browser_state_summary(page: Any, state: "PlaybackState") -> s
     feature_total = 0
     feature_src = 0
     feature_playing = 0
+    feature_errors = 0
     ad_playing = 0
     for target in frames or [page]:
         raw_url = getattr(target, "url", "")
@@ -180,7 +181,9 @@ async def _collect_browser_state_summary(page: Any, state: "PlaybackState") -> s
                 "for (let n = v, d = 0; n && d < 8; n = n.parentElement, d++) { "
                 "cls += ' ' + (typeof n.className === 'string' ? n.className : '') + ' ' + (n.id || ''); } "
                 "return {src: v.currentSrc || v.src || '', muted: !!v.muted, paused: !!v.paused, "
-                "rs: Number(v.readyState || 0), w: v.offsetWidth || 0, h: v.offsetHeight || 0, container: cls.trim()}; })"
+                "rs: Number(v.readyState || 0), ns: Number(v.networkState || 0), "
+                "err: v.error ? Number(v.error.code || 1) : 0, "
+                "w: v.offsetWidth || 0, h: v.offsetHeight || 0, container: cls.trim()}; })"
             )
             if isinstance(res, list):
                 for item in res:
@@ -204,12 +207,19 @@ async def _collect_browser_state_summary(page: Any, state: "PlaybackState") -> s
                             feature_src += 1
                         if not item.get("paused") and item.get("rs", 0) >= 2:
                             feature_playing += 1
+                        if item.get("err", 0) > 0 or (src and item.get("ns") == 3):
+                            feature_errors += 1
         except Exception:
             pass
     lines.append(
         f"Feature videos: {feature_total} (with_src={feature_src}, playing={feature_playing}); "
         f"ad videos playing: {ad_playing}"
     )
+    if feature_errors > 0 and feature_playing == 0:
+        lines.append(
+            "PLAYER HEALTH WARNING: Active player reported a media/source error — "
+            "look for and click another untried server/mirror tab (`page_state='mirror_selection'`)."
+        )
     if ad_playing > 0 and feature_playing == 0:
         lines.append(
             "AD STATUS: Pre-roll ad is currently playing. If a countdown ('Ends in Xs' / 'Skip ad Xs') is shown, use action_type='wait'. Once 'Skip ad' / close is clickable, click it. Do NOT click Play/Pause while the ad is playing."
@@ -234,6 +244,8 @@ async def _collect_browser_state_summary(page: Any, state: "PlaybackState") -> s
     except Exception:
         pass
 
+    if state.tried_mirrors:
+        lines.append("TRIED MIRRORS/SERVERS (do NOT pick these again): " + ", ".join(state.tried_mirrors[-8:]))
     if state.blocked_targets:
         blocked_fmt = [
             f"selector={s!r}" if s else f"pixel=({x}, {y})"
@@ -311,6 +323,29 @@ class PlaybackState:
     prev_step_unblocked: bool = False
     attempt_history: list[str] = field(default_factory=list)
     blocked_targets: list[tuple[str | None, int | None, int | None]] = field(default_factory=list)
+    popup_target_hits: dict[str, int] = field(default_factory=dict)
+    tried_mirrors: list[str] = field(default_factory=list)
+
+    def record_popup_hit(self, selector: str | None, px: int | None, py: int | None) -> int:
+        """Track popup triggers per target; block repeated pointer-hijacked targets."""
+        key = selector or (f"{px // 16}:{py // 16}" if px is not None and py is not None else "unknown")
+        hits = self.popup_target_hits.get(key, 0) + 1
+        self.popup_target_hits[key] = hits
+        if hits >= 2:
+            self.blocked_targets.append((selector, px, py))
+        return hits
+
+    def record_mirror_switch(self, selector: str | None, px: int | None, py: int | None, reason: str = "") -> None:
+        """Record a tried mirror and clear viewport pixel blocks so the newly loaded player can be operated."""
+        label = selector or (f"({px}, {py})" if px is not None and py is not None else reason[:40] or "mirror")
+        if label not in self.tried_mirrors:
+            self.tried_mirrors.append(label)
+        # Keep previously failed mirror selectors blocked, but clear center-player pixel blocks
+        # because the new mirror mounts its own player in the same viewport region.
+        self.blocked_targets = [(s, bx, by) for s, bx, by in self.blocked_targets if s]
+        if selector:
+            self.blocked_targets.append((selector, px, py))
+        self.popup_target_hits.clear()
 
     def is_target_blocked(self, selector: str | None, px: int | None, py: int | None) -> bool:
         """True if this selector or nearby pixel (<=16px) already failed with zero effect."""
@@ -486,6 +521,7 @@ class PlaybackGraph:
             # Main Agentic Cycle Loop (Observe with Eyes -> Act with Hands -> Re-observe)
             total_cycles = state.max_attempts
             max_popup_bonus = 2
+            max_mirror_bonus = 4
             attempt = 0
             while attempt < total_cycles:
                 state.prev_step_unblocked = bool(
@@ -609,8 +645,15 @@ class PlaybackGraph:
                         continue
                     if state.popup_seen:
                         logger.info("[PlaybackGraph] Unexpected popup closed — re-inspecting page with Vision.")
+                        bx, by = state.last_pixel if state.last_pixel else (None, None)
+                        state.record_popup_hit(state.last_selector, bx, by)
+                        hint = (
+                            "pointer click hijacked — prefer dom_click on selector or another target"
+                            if action_type == "click"
+                            else "still paused"
+                        )
                         state.attempt_history.append(
-                            f"Cycle {state.attempt}: {action_type} selector={state.last_selector!r} pixel={state.last_pixel} -> POPUP OPENED & CLOSED (still paused)"
+                            f"Cycle {state.attempt}: {action_type} selector={state.last_selector!r} pixel={state.last_pixel} -> POPUP OPENED & CLOSED ({hint})"
                         )
                         if max_popup_bonus > 0:
                             total_cycles += 1
@@ -619,6 +662,17 @@ class PlaybackGraph:
                         continue
                     if await self._confirm_goal(state, f"attempt {state.attempt} action"):
                         return True
+                    if plan.get("page_state") == "mirror_selection" and action_type in {"click", "dom_click"}:
+                        bx, by = state.last_pixel if state.last_pixel else (None, None)
+                        state.record_mirror_switch(state.last_selector, bx, by, reason=plan.get("reason", ""))
+                        state.attempt_history.append(
+                            f"Cycle {state.attempt}: switched mirror via {state.last_selector or state.last_pixel} -> inspect & play new player"
+                        )
+                        if max_mirror_bonus > 0:
+                            total_cycles += 1
+                            max_mirror_bonus -= 1
+                        await asyncio.sleep(0.6)
+                        continue
 
                 if action_type in {"click", "double_click", "dom_click"}:
                     bx, by = state.last_pixel if state.last_pixel else (None, None)

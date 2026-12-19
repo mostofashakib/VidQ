@@ -510,3 +510,80 @@ async def test_playback_graph_rejects_repeated_failed_pixel_and_forces_think():
     assert result is True
     assert mock_cu.click_at_pixel.await_args_list == [((1354, 826),), ((250, 789),)]
     assert [call.kwargs.get("think") for call in mock_llm.execute.call_args_list] == [False, False, True]
+
+
+def test_playback_state_blocks_target_after_repeated_popup_hijacks():
+    state = PlaybackState(page=MagicMock(), llm_manager=None)
+    assert state.record_popup_hit(None, 608, 724) == 1
+    assert not state.is_target_blocked(None, 608, 724)
+    assert state.record_popup_hit(None, 608, 724) == 2
+    assert state.is_target_blocked(None, 610, 722)
+
+
+@pytest.mark.asyncio
+async def test_playback_graph_switches_mirror_clears_player_pixel_blocks_and_confirms_play():
+    """Failing center-player pixel on Server 1 clears after mirror_selection so Server 2 can play."""
+    mock_page = MagicMock()
+    mock_page.viewport_size = {"width": 1280, "height": 720}
+    mock_page.frames = [mock_page]
+    mock_page.content = AsyncMock(return_value="<html><body><button id='srv2'>Server 2</button><video></video></body></html>")
+
+    plans = [
+        {"page_state": "paused_player", "action_type": "click", "action_selector": None, "pixel_x": 640, "pixel_y": 360, "reason": "Play Server 1"},
+        {"page_state": "mirror_selection", "action_type": "dom_click", "action_selector": "#srv2", "pixel_x": 200, "pixel_y": 600, "reason": "Server 1 dead, switch to Server 2"},
+        {"page_state": "paused_player", "action_type": "click", "action_selector": None, "pixel_x": 640, "pixel_y": 360, "reason": "Play Server 2"},
+    ]
+    call_idx = {"n": 0}
+    mock_llm = MagicMock()
+
+    async def fake_execute(*a, **k):
+        idx = call_idx["n"]
+        call_idx["n"] += 1
+        return plans[min(idx, len(plans) - 1)]
+
+    mock_llm.execute = AsyncMock(side_effect=fake_execute)
+    play_state = {"server": 1, "playing": False}
+
+    async def is_playing(_p):
+        return play_state["playing"]
+
+    graph = PlaybackGraph(
+        is_playing_fn=is_playing,
+        pre_pass_fn=None,
+        force_play_js_fn=AsyncMock(return_value=False),
+        try_direct_play_fn=None,
+        media_session_fn=AsyncMock(return_value=False),
+        request_fullscreen_fn=AsyncMock(),
+        skip_fullscreen=True,
+    )
+
+    with patch("app.services.scraper.playback_graph.ComputerUse") as mock_cu_cls, \
+            patch("app.services.scraper.playback_graph.asyncio.sleep", new=AsyncMock()):
+        mock_cu = MagicMock()
+        mock_cu.screenshot = AsyncMock(return_value=b"fake-jpeg")
+        mock_cu.aria_snapshot = AsyncMock(return_value="")
+        mock_cu.aria_snapshot_for_frame = AsyncMock(return_value="")
+
+        async def selector_click(sel, prefer_dom=False):
+            if sel == "#srv2":
+                play_state["server"] = 2
+                return True
+            return False
+
+        async def pixel_click(x, y):
+            if play_state["server"] == 2 and (x, y) == (640, 360):
+                play_state["playing"] = True
+            return True
+
+        mock_cu.click_by_selector = AsyncMock(side_effect=selector_click)
+        mock_cu.click_at_pixel = AsyncMock(side_effect=pixel_click)
+        mock_cu_cls.return_value = mock_cu
+
+        # max_attempts=2 would fail on mirror 2 without mirror_selection bonus & pixel-block reset
+        state = PlaybackState(page=mock_page, llm_manager=mock_llm, max_attempts=2)
+        result = await graph.run(state)
+
+    assert result is True
+    assert state.tried_mirrors == ["#srv2"]
+    assert play_state["server"] == 2
+    assert mock_cu.click_at_pixel.await_args_list == [((640, 360),), ((640, 360),)]

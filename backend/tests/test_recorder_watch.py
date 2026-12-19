@@ -282,5 +282,9 @@ async def test_recover_paused_or_stalled_uses_eyes_and_hands_agent(monkeypatch):
     monkeypatch.setattr("app.services.scraper.recorder_watch.activate_player_facades", facade_mock)
 
     await _recover_paused_or_stalled(page, frame, "video", llm)
-    agent_mock.assert_awaited_once_with(page, llm, max_attempts=3)
+    agent_mock.assert_awaited_once()
+    args, kwargs = agent_mock.await_args
+    assert args == (page, llm)
+    assert kwargs["max_attempts"] == 5
+    assert any("mirror" in h.lower() for h in kwargs["initial_history"])
     facade_mock.assert_not_awaited()
